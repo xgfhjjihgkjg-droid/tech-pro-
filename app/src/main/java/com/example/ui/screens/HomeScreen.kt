@@ -144,6 +144,7 @@ import com.example.data.ConversationSearchDsa
 import com.example.data.DirectoryUser
 import com.example.data.GroupListItemUi
 import com.example.data.LocalAppStrings
+import com.example.data.PrefixTrieIndex
 import com.example.data.PresenceStatus
 import com.example.data.PrivacyAudience
 import com.example.data.ScheduledMessageStatus
@@ -738,12 +739,25 @@ fun HomeScreen(
                     }
                     is UiState.Success -> {
                         var directoryQuery by remember { mutableStateOf("") }
-                        val peers = remember(state.data, currentUserId, directoryQuery) {
-                            val others = state.data.filter { it.uid != currentUserId }
-                            if (directoryQuery.isBlank()) {
+                        val others = remember(state.data, currentUserId) {
+                            state.data.filter { it.uid != currentUserId }
+                        }
+                        val directoryTrie = remember(others) {
+                            PrefixTrieIndex<DirectoryUser>().apply {
+                                others.forEach { user ->
+                                    insertSearchFields(user, user.displayName, user.handle, user.uid)
+                                }
+                            }
+                        }
+                        val peers = remember(others, directoryTrie, directoryQuery) {
+                            val cleanQuery = directoryQuery.trim()
+                            if (cleanQuery.isEmpty()) {
                                 others
                             } else {
-                                UserDirectoryDsa.filterAndRankUsers(others, directoryQuery)
+                                val trieHits = directoryTrie.searchPrefix(cleanQuery, limit = 50)
+                                trieHits.ifEmpty {
+                                    UserDirectoryDsa.filterAndRankUsers(others, cleanQuery)
+                                }
                             }
                         }
                         if (state.data.any { it.uid != currentUserId }) {

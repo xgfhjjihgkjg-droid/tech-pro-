@@ -63,6 +63,27 @@ class PrefixTrieIndex<T : Any> {
         }
     }
 
+    /**
+     * Indexes full string plus whitespace-delimited tokens (e.g., first/last name, @handle without '@')
+     * so autocomplete matches any name token in O(L + K).
+     */
+    fun insertSearchFields(item: T, vararg fields: String) {
+        for (field in fields) {
+            val trimmed = field.trim().lowercase(Locale.ROOT)
+            if (trimmed.isEmpty()) continue
+            insert(trimmed, item)
+            val strippedHandle = trimmed.removePrefix("@")
+            if (strippedHandle != trimmed && strippedHandle.isNotEmpty()) {
+                insert(strippedHandle, item)
+            }
+            trimmed.split(' ', '_', '-', '.')
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != trimmed }
+                .forEach { token -> insert(token, item) }
+        }
+    }
+
     fun searchPrefix(prefix: String, limit: Int = 50): List<T> {
         val clean = prefix.trim().lowercase(Locale.ROOT)
         if (clean.isEmpty()) return emptyList()
@@ -76,6 +97,273 @@ class PrefixTrieIndex<T : Any> {
             node.items.take(limit)
         }
     }
+}
+
+/**
+ * O(1) Conversation List Reordering using a HashMap + Doubly Linked List (LRU-head pattern).
+ * Moving an active conversation to the top on send/receive takes O(1) pointer rewiring
+ * instead of O(N log N) full-list re-sorting.
+ */
+class ConversationLruOrderIndex<T : Any>(
+    private val idSelector: (T) -> String
+) {
+    private class Node<T : Any>(
+        val id: String,
+        var value: T,
+        var prev: Node<T>? = null,
+        var next: Node<T>? = null
+    )
+
+    private val index = HashMap<String, Node<T>>(64)
+    private var head: Node<T>? = null
+    private var tail: Node<T>? = null
+
+    @Synchronized
+    fun seed(orderedNewestFirst: List<T>) {
+        index.clear()
+        head = null
+        tail = null
+        for (item in orderedNewestFirst) {
+            val id = idSelector(item)
+            if (id.isBlank() || index.containsKey(id)) continue
+            val node = Node(id = id, value = item)
+            appendTail(node)
+            index[id] = node
+        }
+    }
+
+    /**
+     * O(1) promote-to-top when a message is sent or received in conversation [id].
+     */
+    @Synchronized
+    fun onConversationActivity(updatedItem: T) {
+        val id = idSelector(updatedItem)
+        if (id.isBlank()) return
+        val existing = index[id]
+        if (existing != null) {
+            existing.value = updatedItem
+            moveToHead(existing)
+        } else {
+            val node = Node(id = id, value = updatedItem)
+            prependHead(node)
+            index[id] = node
+        }
+    }
+
+    /**
+     * O(1) updates an existing conversation's metadata (e.g., unread count/presence) without reordering.
+     */
+    @Synchronized
+    fun updateInPlace(updatedItem: T): Boolean {
+        val id = idSelector(updatedItem)
+        val existing = index[id] ?: return false
+        existing.value = updatedItem
+        return true
+    }
+
+    /**
+     * O(1) removal when a conversation is deleted or archived.
+     */
+    @Synchronized
+    fun remove(conversationId: String): Boolean {
+        val node = index.remove(conversationId) ?: return false
+        unlink(node)
+        return true
+    }
+
+    @Synchronized
+    fun size(): Int = index.size
+
+    @Synchronized
+    fun snapshot(): List<T> {
+        if (index.isEmpty()) return emptyList()
+        val out = ArrayList<T>(index.size)
+        var cur = head
+        while (cur != null) {
+            out.add(cur.value)
+            cur = cur.next
+        }
+        return out
+    }
+
+    private fun moveToHead(node: Node<T>) {
+        if (node === head) return
+        unlink(node)
+        prependHead(node)
+    }
+
+    private fun prependHead(node: Node<T>) {
+        node.prev = null
+        node.next = head
+        head?.prev = node
+        head = node
+        if (tail == null) {
+            tail = node
+        }
+    }
+
+    private fun appendTail(node: Node<T>) {
+        node.next = null
+        node.prev = tail
+        tail?.next = node
+        tail = node
+        if (head == null) {
+            head = node
+        }
+    }
+
+    private fun unlink(node: Node<T>) {
+        val p = node.prev
+        val n = node.next
+        if (p != null) p.next = n else head = n
+        if (n != null) n.prev = p else tail = p
+        node.prev = null
+        node.next = null
+    }
+}
+
+/**
+ * Deque-backed Sliding Window buffer for lag-free chat scrolling.
+ * Holds a bounded window (e.g., 40 initial + up to 160 retained) so Compose LazyColumn
+ * renders only active messages and prepends older history pages without jumping.
+ */
+class SlidingWindowMessageDeque<T : Any>(
+    private val maxRetained: Int = 160,
+    private val idSelector: (T) -> String
+) {
+    private val deque = ArrayDeque<T>(maxRetained.coerceAtMost(256))
+    private val seenIds = HashSet<String>(maxRetained.coerceAtMost(256))
+
+    /**
+     * Replaces or appends the newest live window (ordered oldest -> newest).
+     */
+    @Synchronized
+    fun appendOrUpdateLatestWindow(latestChronological: List<T>) {
+        if (latestChronological.isEmpty()) return
+        val incomingById = HashMap<String, T>(latestChronological.size)
+        for (item in latestChronological) {
+            incomingById[idSelector(item)] = item
+        }
+        for (i in 0 until deque.size) {
+            val id = idSelector(deque[i])
+            val refreshed = incomingById.remove(id)
+            if (refreshed != null) {
+                deque[i] = refreshed
+            }
+        }
+        for (item in latestChronological) {
+            val id = idSelector(item)
+            if (id in incomingById && seenIds.add(id)) {
+                deque.addLast(item)
+            }
+        }
+        while (deque.size > maxRetained) {
+            val evicted = deque.removeFirst()
+            seenIds.remove(idSelector(evicted))
+        }
+    }
+
+    /**
+     * Prepends an older page fetched via cursor pagination (oldest -> newest order).
+     * Returns the exact number of newly inserted items so LazyColumn can restore scroll anchor.
+     */
+    @Synchronized
+    fun prependOlderPage(olderChronological: List<T>): Int {
+        var addedCount = 0
+        for (i in olderChronological.lastIndex downTo 0) {
+            val item = olderChronological[i]
+            val id = idSelector(item)
+            if (seenIds.add(id)) {
+                deque.addFirst(item)
+                addedCount++
+            }
+        }
+        while (deque.size > maxRetained) {
+            val evicted = deque.removeLast()
+            seenIds.remove(idSelector(evicted))
+        }
+        return addedCount
+    }
+
+    @Synchronized
+    fun oldestCursorItem(): T? = deque.firstOrNull()
+
+    @Synchronized
+    fun newestItem(): T? = deque.lastOrNull()
+
+    @Synchronized
+    fun size(): Int = deque.size
+
+    @Synchronized
+    fun snapshot(): List<T> = deque.toList()
+
+    @Synchronized
+    fun clear() {
+        deque.clear()
+        seenIds.clear()
+    }
+}
+
+/**
+ * Thread-safe O(1) FIFO queue with O(1) deduplication for offline outbox buffering.
+ */
+class FifoOutboxQueue<T : Any>(
+    private val idSelector: (T) -> String
+) {
+    private val queue = ArrayDeque<T>()
+    private val ids = HashSet<String>()
+
+    @Synchronized
+    fun enqueue(item: T): Boolean {
+        val id = idSelector(item)
+        if (!ids.add(id)) return false
+        queue.addLast(item)
+        return true
+    }
+
+    @Synchronized
+    fun peek(): T? = queue.firstOrNull()
+
+    @Synchronized
+    fun dequeue(): T? {
+        val head = queue.removeFirstOrNull() ?: return null
+        ids.remove(idSelector(head))
+        return head
+    }
+
+    @Synchronized
+    fun removeById(id: String): Boolean {
+        if (!ids.remove(id)) return false
+        val iterator = queue.iterator()
+        while (iterator.hasNext()) {
+            if (idSelector(iterator.next()) == id) {
+                iterator.remove()
+                return true
+            }
+        }
+        return false
+    }
+
+    @Synchronized
+    fun restoreAll(itemsInOrder: List<T>) {
+        queue.clear()
+        ids.clear()
+        for (item in itemsInOrder) {
+            val id = idSelector(item)
+            if (ids.add(id)) {
+                queue.addLast(item)
+            }
+        }
+    }
+
+    @Synchronized
+    fun snapshot(): List<T> = queue.toList()
+
+    @Synchronized
+    fun size(): Int = queue.size
+
+    @Synchronized
+    fun isEmpty(): Boolean = queue.isEmpty()
 }
 
 @Immutable
