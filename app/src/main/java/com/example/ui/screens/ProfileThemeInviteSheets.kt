@@ -81,6 +81,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import com.example.data.AppAccentTheme
 import com.example.data.AppFontStyle
 import com.example.data.AppLanguage
@@ -93,9 +96,12 @@ import com.example.data.PrivacyAudience
 import com.example.data.PrivateAccount
 import com.example.data.ThemePreferencesRepository
 import com.example.data.ThemeSettings
+import com.example.ui.components.AvatarPreset
 import com.example.ui.components.UserAvatarWithPresence
 import com.example.ui.components.compressAvatarToBase64
+import com.example.ui.components.compressAvatarToJpegBytes
 import com.example.ui.components.rememberDecodedFileBitmap
+import com.example.ui.components.renderPresetAvatarToJpegBytes
 import com.example.ui.theme.accentSwatchColor
 import com.example.ui.theme.fontFamilyForStyle
 import kotlinx.coroutines.launch
@@ -105,6 +111,8 @@ import kotlinx.coroutines.launch
 fun ProfileControlSheet(
     myProfile: DirectoryUser?,
     privateAccount: PrivateAccount?,
+    isUploadingPhoto: Boolean = false,
+    onUploadPhotoToStorage: (jpegBytes: ByteArray, onComplete: (Result<String>) -> Unit) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
     onSaveProfile: (
         displayName: String,
@@ -118,7 +126,8 @@ fun ProfileControlSheet(
         readReceiptsEnabled: Boolean,
         lastSeenVisibility: PrivacyAudience,
         photoVisibility: PrivacyAudience,
-        statusVisibility: PrivacyAudience
+        statusVisibility: PrivacyAudience,
+        photoUrl: String?
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -130,23 +139,44 @@ fun ProfileControlSheet(
     var statusMessage by remember(myProfile?.statusMessage) { mutableStateOf(myProfile?.statusMessage ?: "") }
     var statusMood by remember(myProfile?.statusMood) { mutableStateOf(myProfile?.statusMood ?: "Available") }
     var presence by remember(myProfile?.presence) { mutableStateOf(myProfile?.presenceEnum ?: PresenceStatus.ONLINE) }
+    var pendingPhotoUrl by remember(myProfile?.photoUrl) { mutableStateOf(myProfile?.photoUrl) }
     var pendingAvatarBase64 by remember(myProfile?.avatarBase64) { mutableStateOf(myProfile?.avatarBase64) }
     var clearAvatar by remember { mutableStateOf(false) }
     var isProcessingDp by remember { mutableStateOf(false) }
+    var uploadError by remember { mutableStateOf<String?>(null) }
 
     val moods = listOf("Available", "In Focus", "In a Call", "On the Move", "Encrypted")
+    val uploadInProgress = isProcessingDp || isUploadingPhoto
+
+    fun uploadBytes(bytes: ByteArray) {
+        uploadError = null
+        onUploadPhotoToStorage(bytes) { result ->
+            result
+                .onSuccess { url ->
+                    pendingPhotoUrl = url
+                    pendingAvatarBase64 = null
+                    clearAvatar = false
+                    uploadError = null
+                }
+                .onFailure { err ->
+                    uploadError = err.message ?: "Failed to upload profile photo"
+                }
+        }
+    }
 
     val dpPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             isProcessingDp = true
+            uploadError = null
             scope.launch {
-                val b64 = compressAvatarToBase64(context, uri)
+                val bytes = compressAvatarToJpegBytes(context, uri)
                 isProcessingDp = false
-                if (b64 != null) {
-                    pendingAvatarBase64 = b64
-                    clearAvatar = false
+                if (bytes != null) {
+                    uploadBytes(bytes)
+                } else {
+                    uploadError = "Could not read selected image."
                 }
             }
         }
@@ -168,79 +198,179 @@ fun ProfileControlSheet(
                 style = MaterialTheme.typography.titleLarge
             )
 
-            // DP Control Row
+            // Profile Picture Storage & Selection Card
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    var showFullMyDp by remember { mutableStateOf(false) }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable { showFullMyDp = true },
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        UserAvatarWithPresence(
-                            name = displayName.ifBlank { "ToKer" },
-                            photoUrl = if (clearAvatar) null else myProfile?.photoUrl,
-                            presence = presence,
-                            size = 64.dp,
-                            avatarBase64 = if (clearAvatar) null else pendingAvatarBase64
-                        )
-                        if (isProcessingDp) {
-                            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                        }
-                    }
-                    if (showFullMyDp) {
-                        com.example.ui.components.ProfileAvatarViewerDialog(
-                            name = displayName.ifBlank { "ToKer" },
-                            handle = handle,
-                            photoUrl = if (clearAvatar) null else myProfile?.photoUrl,
-                            avatarBase64 = if (clearAvatar) null else pendingAvatarBase64,
-                            statusMessage = statusMessage,
-                            presence = presence,
-                            onDismiss = { showFullMyDp = false }
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                dpPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
-                            shape = RoundedCornerShape(12.dp),
+                        var showFullMyDp by remember { mutableStateOf(false) }
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("pick_profile_dp_button")
+                                .clip(CircleShape)
+                                .clickable { showFullMyDp = true },
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(strings.galleryLabel)
-                        }
-                        if (!pendingAvatarBase64.isNullOrBlank() || (!myProfile?.photoUrl.isNullOrBlank() && !clearAvatar)) {
-                            TextButton(
-                                onClick = {
-                                    pendingAvatarBase64 = null
-                                    clearAvatar = true
-                                },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("remove_profile_dp_button")
-                            ) {
-                                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(strings.removeLabel)
+                            UserAvatarWithPresence(
+                                name = displayName.ifBlank { "ToKer" },
+                                photoUrl = if (clearAvatar) null else pendingPhotoUrl,
+                                presence = presence,
+                                size = 68.dp,
+                                avatarBase64 = if (clearAvatar) null else pendingAvatarBase64
+                            )
+                            if (uploadInProgress) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(68.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .testTag("profile_photo_upload_progress"),
+                                            strokeWidth = 2.5.dp
+                                        )
+                                    }
+                                }
                             }
                         }
+                        if (showFullMyDp) {
+                            com.example.ui.components.ProfileAvatarViewerDialog(
+                                name = displayName.ifBlank { "ToKer" },
+                                handle = handle,
+                                photoUrl = if (clearAvatar) null else pendingPhotoUrl,
+                                avatarBase64 = if (clearAvatar) null else pendingAvatarBase64,
+                                statusMessage = statusMessage,
+                                presence = presence,
+                                onDismiss = { showFullMyDp = false }
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    dpPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                },
+                                enabled = !uploadInProgress,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pick_profile_dp_button")
+                            ) {
+                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (uploadInProgress) {
+                                        stringResource(R.string.uploading_profile_photo)
+                                    } else {
+                                        stringResource(R.string.upload_profile_photo)
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!pendingPhotoUrl.isNullOrBlank() && !clearAvatar &&
+                                pendingPhotoUrl?.contains("firebasestorage", ignoreCase = true) == true
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.profile_photo_stored_cloud),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.testTag("profile_photo_stored_badge")
+                                )
+                            }
+                            if (!pendingAvatarBase64.isNullOrBlank() || (!pendingPhotoUrl.isNullOrBlank() && !clearAvatar)) {
+                                TextButton(
+                                    onClick = {
+                                        pendingAvatarBase64 = null
+                                        pendingPhotoUrl = null
+                                        clearAvatar = true
+                                        uploadError = null
+                                    },
+                                    enabled = !uploadInProgress,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("remove_profile_dp_button")
+                                ) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(strings.removeLabel)
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.choose_preset_avatar_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AvatarPreset.entries.forEach { preset ->
+                            Surface(
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !uploadInProgress) {
+                                        isProcessingDp = true
+                                        uploadError = null
+                                        scope.launch {
+                                            val bytes = renderPresetAvatarToJpegBytes(preset, displayName)
+                                            isProcessingDp = false
+                                            uploadBytes(bytes)
+                                        }
+                                    }
+                                    .testTag("preset_avatar_${preset.id}")
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.linearGradient(
+                                                colors = listOf(
+                                                    Color(preset.startColorHex),
+                                                    Color(preset.endColorHex)
+                                                )
+                                            )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "T",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (!uploadError.isNullOrBlank()) {
+                        Text(
+                            text = uploadError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("profile_photo_upload_error")
+                        )
                     }
                 }
             }
@@ -329,11 +459,12 @@ fun ProfileControlSheet(
                         privateAccount?.readReceiptsEnabled ?: true,
                         myProfile?.lastSeenVisibilityEnum ?: PrivacyAudience.EVERYONE,
                         myProfile?.photoVisibilityEnum ?: PrivacyAudience.EVERYONE,
-                        myProfile?.statusVisibilityEnum ?: PrivacyAudience.EVERYONE
+                        myProfile?.statusVisibilityEnum ?: PrivacyAudience.EVERYONE,
+                        if (clearAvatar) null else pendingPhotoUrl
                     )
                     onDismiss()
                 },
-                enabled = displayName.isNotBlank() && !isProcessingDp,
+                enabled = displayName.isNotBlank() && !uploadInProgress,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -711,7 +842,7 @@ fun ThemeCustomizationSheet(
                 ) {
                     Icon(Icons.Default.Wallpaper, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(strings.galleryLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(strings.pickGifFromGallery, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (themeSettings.chatWallpaperPath != null) {
                     OutlinedButton(
@@ -827,10 +958,11 @@ fun InviteFriendsSheet(
     val myHandle = myProfile?.handle ?: "@toker_user"
     val myName = myProfile?.displayName ?: "ToKer"
     val fingerprint = myProfile?.keyFingerprint ?: ""
+    val shareUrl = remember(context) { context.getString(R.string.app_share_url) }
     val inviteText = buildString {
         append("ToKer ($myName • $myHandle")
         if (fingerprint.isNotBlank()) append(" • $fingerprint")
-        append(") https://ais-pre-s4iiq3b4eixirwhcf2vh3h-216920005579.asia-east1.run.app")
+        append(") $shareUrl")
     }
 
     val peers = directoryUsers.filter { it.uid != currentUserId }

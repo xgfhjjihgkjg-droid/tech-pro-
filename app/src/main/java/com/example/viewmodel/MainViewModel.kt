@@ -5,17 +5,24 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.crypto.CryptoEngine
 import com.example.crypto.IdentityKeyBundle
+import com.example.data.AccountStatus
+import com.example.data.AdminAuditLog
+import com.example.data.AdminRole
 import com.example.data.AuthorStoriesGroup
 import com.example.data.BackupManager
+import com.example.data.BoundedLruCache
 import com.example.data.CallSession
 import com.example.data.CallStatus
 import com.example.data.ChatRepository
+import com.example.data.ContactSyncHelper
 import com.example.data.Conversation
 import com.example.data.ConversationListItemUi
+import com.example.data.DevicePhoneContact
 import com.example.data.DirectoryUser
 import com.example.data.GroupChat
 import com.example.data.GroupListItemUi
 import com.example.data.LiveStory
+import com.example.data.MessageCountSummary
 import com.example.data.PresenceStatus
 import com.example.data.PrivacyAudience
 import com.example.data.PrivateAccount
@@ -28,12 +35,16 @@ import com.example.data.ScheduledMessageStatus
 import com.example.data.StatusUpdate
 import com.example.data.StoryGradient
 import com.example.data.StoryType
+import com.example.data.SyncedContactsResult
 import com.example.data.UiState
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,9 +53,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -69,6 +82,104 @@ class MainViewModel(
     private val _actionMessage = MutableStateFlow<String?>(null)
     val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
 
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _isUploadingProfilePhoto = MutableStateFlow(false)
+    val isUploadingProfilePhoto: StateFlow<Boolean> = _isUploadingProfilePhoto.asStateFlow()
+
+    private val _isDeletingAccount = MutableStateFlow(false)
+    val isDeletingAccount: StateFlow<Boolean> = _isDeletingAccount.asStateFlow()
+
+    private val _conversationStats = MutableStateFlow<Map<String, MessageCountSummary>>(emptyMap())
+    private val _groupStats = MutableStateFlow<Map<String, MessageCountSummary>>(emptyMap())
+    private var lastKnownConversationIds: List<String> = emptyList()
+    private var lastKnownGroupIds: List<String> = emptyList()
+
+    private val previewCache = BoundedLruCache<String, String>(256)
+
+    val isBootstrapAdmin: Boolean =
+        email.equals(ChatRepository.BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) &&
+            FirebaseAuth.getInstance().currentUser?.isEmailVerified == true
+
+    val myAdminRole: StateFlow<AdminRole?> = repository.observeMyAdminRole(currentUserId)
+        .catch { error ->
+            unwrapFirestoreOrThrow(error, "observeMyAdminRole")
+            emit(null)
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = null
+        )
+
+    val isAdmin: StateFlow<Boolean> = myAdminRole
+        .map { role -> role != null || isBootstrapAdmin }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = isBootstrapAdmin
+        )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val adminDirectoryUsers: StateFlow<UiState<List<DirectoryUser>>> = isAdmin
+        .flatMapLatest { admin ->
+            if (!admin) {
+                flowOf<UiState<List<DirectoryUser>>>(UiState.Success(emptyList()))
+            } else {
+                repository.observeAllDirectoryUsersForAdmin()
+                    .map<List<DirectoryUser>, UiState<List<DirectoryUser>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val root = unwrapFirestoreOrThrow(error, "observeAllDirectoryUsersForAdmin")
+                        emit(UiState.Error(root.message ?: "Failed to load admin directory"))
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val adminRoles: StateFlow<List<AdminRole>> = isAdmin
+        .flatMapLatest { admin ->
+            if (!admin) {
+                flowOf(emptyList())
+            } else {
+                repository.observeAllAdminRoles()
+                    .catch { error ->
+                        unwrapFirestoreOrThrow(error, "observeAllAdminRoles")
+                        emit(emptyList())
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = emptyList()
+        )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val adminAuditLogs: StateFlow<UiState<List<AdminAuditLog>>> = isAdmin
+        .flatMapLatest { admin ->
+            if (!admin) {
+                flowOf<UiState<List<AdminAuditLog>>>(UiState.Success(emptyList()))
+            } else {
+                repository.observeAdminAuditLogs()
+                    .map<List<AdminAuditLog>, UiState<List<AdminAuditLog>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val root = unwrapFirestoreOrThrow(error, "observeAdminAuditLogs")
+                        emit(UiState.Error(root.message ?: "Failed to load audit logs"))
+                    }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
+
     val myProfile: StateFlow<DirectoryUser?> = repository.observeDirectoryUser(currentUserId)
         .catch { error ->
             unwrapFirestoreOrThrow(error, "observeMyProfile")
@@ -90,16 +201,32 @@ class MainViewModel(
         )
 
     private val _hydratedPeers = MutableStateFlow<Map<String, DirectoryUser>>(emptyMap())
+    private val _activeConversationPeerIds = MutableStateFlow<List<String>>(emptyList())
     private val fetchedPeerIds = mutableSetOf<String>()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val observedConversationPeers: StateFlow<Map<String, DirectoryUser>> =
+        _activeConversationPeerIds
+            .flatMapLatest { peerIds ->
+                if (peerIds.isEmpty()) flowOf(emptyMap())
+                else repository.observeDirectoryUsersByIds(peerIds)
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = emptyMap()
+            )
 
     val hydratedDirectoryMap: StateFlow<Map<String, DirectoryUser>> = combine(
         repository.observeDirectoryUsers(),
         _hydratedPeers,
+        observedConversationPeers,
         myProfile
-    ) { discoverable, extra, me ->
+    ) { discoverable, extra, observedPeers, me ->
         val map = LinkedHashMap<String, DirectoryUser>()
         extra.forEach { (k, v) -> map[k] = v }
         discoverable.forEach { map[it.uid] = it }
+        observedPeers.forEach { (k, v) -> map[k] = v }
         if (me != null) map[me.uid] = me
         map
     }
@@ -156,6 +283,7 @@ class MainViewModel(
         }
         UiState.Success(filtered) as UiState<List<StatusUpdate>>
     }
+        .flowOn(Dispatchers.Default)
         .catch { error ->
             val root = unwrapFirestoreOrThrow(error, "observePublicStatuses")
             emit(UiState.Error(root.message ?: "Failed to load status updates"))
@@ -199,6 +327,7 @@ class MainViewModel(
         )
         UiState.Success(grouped) as UiState<List<AuthorStoriesGroup>>
     }
+        .flowOn(Dispatchers.Default)
         .catch { error ->
             val root = unwrapFirestoreOrThrow(error, "observeLiveStories")
             emit(UiState.Error(root.message ?: "Failed to load live stories"))
@@ -210,13 +339,29 @@ class MainViewModel(
         )
 
     val conversations: StateFlow<UiState<List<ConversationListItemUi>>> = combine(
-        repository.observeConversations(currentUserId),
+        repository.observeConversations(currentUserId).onEach { convs ->
+            val ids = convs.map { it.id }
+            lastKnownConversationIds = ids
+            val peerIds = convs.map { it.peerIdFor(currentUserId) }.filter { it.isNotBlank() }.distinct()
+            if (_activeConversationPeerIds.value != peerIds) {
+                _activeConversationPeerIds.value = peerIds
+            }
+            if (ids.isNotEmpty()) {
+                viewModelScope.launch {
+                    val stats = repository.fetchConversationMessageStats(ids, currentUserId, fromServer = false)
+                    if (stats.isNotEmpty()) {
+                        _conversationStats.value = _conversationStats.value + stats
+                    }
+                }
+            }
+        },
         hydratedDirectoryMap,
-        _keyBundle
-    ) { convs, dirById, keys ->
+        _keyBundle,
+        _conversationStats
+    ) { convs, dirById, keys, statsMap ->
         ensurePeersHydrated(convs.map { it.peerIdFor(currentUserId) }, dirById)
         val items = convs.map { conv ->
-            buildConversationPreview(conv, dirById, keys)
+            buildConversationPreview(conv, dirById, keys, statsMap[conv.id])
         }
         UiState.Success(items) as UiState<List<ConversationListItemUi>>
     }
@@ -231,26 +376,43 @@ class MainViewModel(
             initialValue = UiState.Loading
         )
 
-    val groups: StateFlow<UiState<List<GroupListItemUi>>> = repository.observeMyGroups(currentUserId)
-        .map<List<GroupChat>, UiState<List<GroupListItemUi>>> { list ->
-            val uiList = list.map { group ->
-                val joinedAt = group.memberJoinedAt[currentUserId] ?: 0L
-                val lastMsgTs = group.lastMessageAt?.toDate()?.time ?: 0L
-                val preview = when {
-                    group.lastMessageCiphertext.isBlank() ->
-                        "Encrypted group created • ${group.memberIds.size} members"
-                    joinedAt > 0L && lastMsgTs > 0L && lastMsgTs < joinedAt ->
-                        "Added to group • ${group.memberIds.size} members"
-                    else -> "${group.lastMessageSenderName}: Encrypted message"
+    val groups: StateFlow<UiState<List<GroupListItemUi>>> = combine(
+        repository.observeMyGroups(currentUserId).onEach { list ->
+            val ids = list.map { it.id }
+            lastKnownGroupIds = ids
+            if (ids.isNotEmpty()) {
+                viewModelScope.launch {
+                    val stats = repository.fetchGroupMessageStats(ids, currentUserId, fromServer = false)
+                    if (stats.isNotEmpty()) {
+                        _groupStats.value = _groupStats.value + stats
+                    }
                 }
-                GroupListItemUi(
-                    group = group,
-                    memberCount = group.memberIds.size,
-                    lastMessagePreview = preview
-                )
             }
-            UiState.Success(uiList)
+        },
+        _groupStats
+    ) { list, statsMap ->
+        val uiList = list.map { group ->
+            val joinedAt = group.memberJoinedAt[currentUserId] ?: 0L
+            val lastMsgTs = group.lastMessageAt?.toDate()?.time ?: 0L
+            val preview = when {
+                group.lastMessageCiphertext.isBlank() ->
+                    "Encrypted group created • ${group.memberIds.size} members"
+                joinedAt > 0L && lastMsgTs > 0L && lastMsgTs < joinedAt ->
+                    "Added to group • ${group.memberIds.size} members"
+                else -> "${group.lastMessageSenderName}: Encrypted message"
+            }
+            val stats = statsMap[group.id]
+            GroupListItemUi(
+                group = group,
+                memberCount = group.memberIds.size,
+                lastMessagePreview = preview,
+                messageCount = stats?.totalCount ?: 0,
+                unreadCount = stats?.unreadCount ?: 0
+            )
         }
+        UiState.Success(uiList) as UiState<List<GroupListItemUi>>
+    }
+        .flowOn(Dispatchers.Default)
         .catch { error ->
             val root = unwrapFirestoreOrThrow(error, "observeMyGroups")
             emit(UiState.Error(root.message ?: "Failed to load groups"))
@@ -362,6 +524,18 @@ class MainViewModel(
         }
     }
 
+    fun heartbeatForegroundPresence() {
+        val current = myProfile.value?.presenceEnum
+        val effective = if (current == PresenceStatus.AWAY || current == PresenceStatus.BUSY) {
+            current
+        } else {
+            PresenceStatus.ONLINE
+        }
+        viewModelScope.launch {
+            repository.updatePresence(effective)
+        }
+    }
+
     fun updateStatusBanner(presence: PresenceStatus, mood: String, message: String) {
         viewModelScope.launch {
             repository.updateMyStatusBanner(presence, mood, message)
@@ -392,6 +566,25 @@ class MainViewModel(
         }
     }
 
+    fun uploadProfilePictureToStorage(
+        jpegBytes: ByteArray,
+        onComplete: (Result<String>) -> Unit = {}
+    ) {
+        if (_isUploadingProfilePhoto.value) return
+        viewModelScope.launch {
+            _isUploadingProfilePhoto.value = true
+            try {
+                val result = repository.uploadProfilePictureToStorage(jpegBytes)
+                result
+                    .onSuccess { _actionMessage.value = "Profile photo uploaded to Firebase Storage" }
+                    .onFailure { _actionError.value = it.message ?: "Failed to upload profile photo" }
+                onComplete(result)
+            } finally {
+                _isUploadingProfilePhoto.value = false
+            }
+        }
+    }
+
     fun updateProfileControls(
         displayName: String,
         handle: String,
@@ -404,7 +597,8 @@ class MainViewModel(
         readReceiptsEnabled: Boolean,
         lastSeenVisibility: PrivacyAudience = PrivacyAudience.EVERYONE,
         photoVisibility: PrivacyAudience = PrivacyAudience.EVERYONE,
-        statusVisibility: PrivacyAudience = PrivacyAudience.EVERYONE
+        statusVisibility: PrivacyAudience = PrivacyAudience.EVERYONE,
+        photoUrl: String? = null
     ) {
         viewModelScope.launch {
             repository.updateMyProfileControls(
@@ -419,7 +613,8 @@ class MainViewModel(
                 readReceiptsEnabled = readReceiptsEnabled,
                 lastSeenVisibility = lastSeenVisibility,
                 photoVisibility = photoVisibility,
-                statusVisibility = statusVisibility
+                statusVisibility = statusVisibility,
+                photoUrl = photoUrl
             ).onSuccess {
                 _actionMessage.value = "Profile & privacy controls saved"
             }.onFailure {
@@ -474,6 +669,54 @@ class MainViewModel(
                 .onFailure {
                     _actionError.value = it.message ?: "Failed to update contacts"
                 }
+        }
+    }
+
+    fun bindMyPhoneNumber(rawPhoneNumber: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.bindMyPhoneNumber(rawPhoneNumber)
+                .onSuccess { normalized ->
+                    _actionMessage.value = "Phone number $normalized synced for contact discovery"
+                    onSuccess()
+                }
+                .onFailure {
+                    _actionError.value = it.message ?: "Failed to save phone number"
+                }
+        }
+    }
+
+    fun syncDeviceContacts(
+        deviceContacts: List<DevicePhoneContact>,
+        onComplete: (SyncedContactsResult) -> Unit
+    ) {
+        val directoryUsers = hydratedDirectoryMap.value.values.toList()
+        val currentSaved = privateAccount.value?.savedContactIds ?: emptyList()
+        val syncResult = ContactSyncHelper.matchContactsWithDirectory(
+            deviceContacts = deviceContacts,
+            directoryUsers = directoryUsers,
+            currentUserId = currentUserId
+        )
+        viewModelScope.launch {
+            val matchedUids = syncResult.matchedUsers.map { it.second.uid }
+            if (matchedUids.isNotEmpty()) {
+                repository.mergeSyncedContactIds(matchedUids, currentSaved)
+                    .onSuccess { addedCount ->
+                        _actionMessage.value = when {
+                            addedCount > 0 -> "Synced ${syncResult.matchedUsers.size} ToKer contacts ($addedCount new)"
+                            else -> "Found ${syncResult.matchedUsers.size} synced ToKer contacts"
+                        }
+                    }
+                    .onFailure {
+                        _actionError.value = it.message ?: "Failed to save synced contacts"
+                    }
+            } else {
+                _actionMessage.value = if (deviceContacts.isEmpty()) {
+                    "No phone numbers found in device contacts"
+                } else {
+                    "Checked ${deviceContacts.size} contacts — invite friends to join ToKer"
+                }
+            }
+            onComplete(syncResult)
         }
     }
 
@@ -1075,8 +1318,211 @@ class MainViewModel(
         }
     }
 
+    fun adminToggleSuspend(target: DirectoryUser, reason: String = "") {
+        val nextStatus = if (target.accountStatusEnum == AccountStatus.SUSPENDED) {
+            AccountStatus.ACTIVE
+        } else {
+            AccountStatus.SUSPENDED
+        }
+        viewModelScope.launch {
+            repository.adminSetAccountStatus(target, nextStatus, reason)
+                .onSuccess {
+                    _actionMessage.value = if (nextStatus == AccountStatus.SUSPENDED) {
+                        "Suspended ${target.displayName}"
+                    } else {
+                        "Reactivated ${target.displayName}"
+                    }
+                }
+                .onFailure {
+                    _actionError.value = it.message ?: "Failed to update account status"
+                }
+        }
+    }
+
+    fun adminToggleVerified(target: DirectoryUser) {
+        val next = !target.verifiedBadge
+        viewModelScope.launch {
+            repository.adminSetVerifiedBadge(target, next)
+                .onSuccess {
+                    _actionMessage.value = if (next) {
+                        "Verified ${target.displayName}"
+                    } else {
+                        "Removed verified badge from ${target.displayName}"
+                    }
+                }
+                .onFailure {
+                    _actionError.value = it.message ?: "Failed to update verification badge"
+                }
+        }
+    }
+
+    fun adminToggleDiscoverable(target: DirectoryUser) {
+        val next = !target.discoverable
+        viewModelScope.launch {
+            repository.adminSetDiscoverable(target, next)
+                .onSuccess {
+                    _actionMessage.value = if (next) {
+                        "${target.displayName} is now visible in directory"
+                    } else {
+                        "Hidden ${target.displayName} from directory"
+                    }
+                }
+                .onFailure {
+                    _actionError.value = it.message ?: "Failed to update directory visibility"
+                }
+        }
+    }
+
+    fun adminForceOffline(target: DirectoryUser) {
+        viewModelScope.launch {
+            repository.adminForceOffline(target)
+                .onSuccess { _actionMessage.value = "Set ${target.displayName} offline" }
+                .onFailure { _actionError.value = it.message ?: "Failed to set user offline" }
+        }
+    }
+
+    fun adminSaveNote(target: DirectoryUser, note: String) {
+        viewModelScope.launch {
+            repository.adminUpdateNote(target, note)
+                .onSuccess { _actionMessage.value = "Saved admin note for ${target.displayName}" }
+                .onFailure { _actionError.value = it.message ?: "Failed to save admin note" }
+        }
+    }
+
+    fun adminToggleAdminRole(target: DirectoryUser, currentlyAdmin: Boolean) {
+        viewModelScope.launch {
+            if (currentlyAdmin) {
+                repository.adminRevokeRole(target.uid, target.displayName)
+                    .onSuccess { _actionMessage.value = "Revoked admin role from ${target.displayName}" }
+                    .onFailure { _actionError.value = it.message ?: "Failed to revoke admin role" }
+            } else {
+                repository.adminGrantRole(target, "MODERATOR")
+                    .onSuccess { _actionMessage.value = "Granted moderator role to ${target.displayName}" }
+                    .onFailure { _actionError.value = it.message ?: "Failed to grant admin role" }
+            }
+        }
+    }
+
+    fun adminRemoveUserEntry(target: DirectoryUser) {
+        viewModelScope.launch {
+            repository.adminDeleteDirectoryUser(target)
+                .onSuccess { _actionMessage.value = "Removed ${target.displayName} from directory" }
+                .onFailure { _actionError.value = it.message ?: "Failed to remove directory user" }
+        }
+    }
+
     suspend fun markOfflineBeforeSignOut() {
         repository.updatePresence(PresenceStatus.OFFLINE)
+    }
+
+    fun deleteMyAccount(
+        onDeleted: () -> Unit,
+        onRequiresRecentLogin: (String) -> Unit = {}
+    ) {
+        if (_isDeletingAccount.value) return
+        viewModelScope.launch {
+            _isDeletingAccount.value = true
+            try {
+                repository.deleteMyAccountAndData()
+                    .onSuccess {
+                        cryptoEngine.clearIdentityKeys(currentUserId)
+                        scheduledMessageManager?.clearAllScheduledForOwner(currentUserId)
+                        onDeleted()
+                    }
+                    .onFailure { err ->
+                        val msg = err.message.orEmpty()
+                        if (msg.startsWith("REAUTH_REQUIRED:")) {
+                            onRequiresRecentLogin(msg.removePrefix("REAUTH_REQUIRED:").trim())
+                        } else {
+                            _actionError.value = msg.ifBlank { "Unable to delete account right now." }
+                        }
+                    }
+            } finally {
+                _isDeletingAccount.value = false
+            }
+        }
+    }
+
+    fun refreshMessageCounts() {
+        val convIds = lastKnownConversationIds
+        val grpIds = lastKnownGroupIds
+        if (convIds.isEmpty() && grpIds.isEmpty()) return
+        viewModelScope.launch {
+            coroutineScope {
+                val convDeferred = async {
+                    if (convIds.isNotEmpty()) {
+                        repository.fetchConversationMessageStats(convIds, currentUserId, fromServer = false)
+                    } else emptyMap()
+                }
+                val grpDeferred = async {
+                    if (grpIds.isNotEmpty()) {
+                        repository.fetchGroupMessageStats(grpIds, currentUserId, fromServer = false)
+                    } else emptyMap()
+                }
+                val convStats = convDeferred.await()
+                val grpStats = grpDeferred.await()
+                if (convStats.isNotEmpty()) _conversationStats.value = _conversationStats.value + convStats
+                if (grpStats.isNotEmpty()) _groupStats.value = _groupStats.value + grpStats
+            }
+        }
+    }
+
+    fun refreshChats(showFeedback: Boolean = true) {
+        if (_isRefreshing.value) return
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                coroutineScope {
+                    val dirDeferred = async { repository.refreshDirectoryUsersFromServer() }
+                    val convDeferred = async { repository.refreshConversationsFromServer(currentUserId) }
+                    val grpDeferred = async { repository.refreshGroupsFromServer(currentUserId) }
+
+                    val dirUsers = dirDeferred.await().getOrNull().orEmpty()
+                    val convs = convDeferred.await().getOrNull()
+                    val grps = grpDeferred.await().getOrNull()
+
+                    val convIds = convs?.map { it.id } ?: lastKnownConversationIds
+                    val grpIds = grps?.map { it.id } ?: lastKnownGroupIds
+                    lastKnownConversationIds = convIds
+                    lastKnownGroupIds = grpIds
+
+                    if (dirUsers.isNotEmpty()) {
+                        _hydratedPeers.value = _hydratedPeers.value + dirUsers.associateBy { it.uid }
+                    }
+                    convs?.let { list ->
+                        ensurePeersHydrated(list.map { it.peerIdFor(currentUserId) }, hydratedDirectoryMap.value)
+                    }
+
+                    val convStatsDeferred = async {
+                        if (convIds.isNotEmpty()) {
+                            repository.fetchConversationMessageStats(convIds, currentUserId, fromServer = true)
+                        } else emptyMap()
+                    }
+                    val grpStatsDeferred = async {
+                        if (grpIds.isNotEmpty()) {
+                            repository.fetchGroupMessageStats(grpIds, currentUserId, fromServer = true)
+                        } else emptyMap()
+                    }
+                    val convStats = convStatsDeferred.await()
+                    val grpStats = grpStatsDeferred.await()
+                    _conversationStats.value = convStats
+                    _groupStats.value = grpStats
+
+                    if (showFeedback) {
+                        val totalUnread = convStats.values.sumOf { it.unreadCount } +
+                            grpStats.values.sumOf { it.unreadCount }
+                        val unreadWord = if (totalUnread == 1) "unread message" else "unread messages"
+                        _actionMessage.value = "Refreshed • $totalUnread $unreadWord"
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _actionError.value = e.message ?: "Failed to refresh chats"
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
     }
 
     fun clearFeedback() {
@@ -1087,7 +1533,8 @@ class MainViewModel(
     private fun buildConversationPreview(
         conv: Conversation,
         dirById: Map<String, DirectoryUser>,
-        keys: IdentityKeyBundle?
+        keys: IdentityKeyBundle?,
+        stats: MessageCountSummary?
     ): ConversationListItemUi {
         val peerId = conv.peerIdFor(currentUserId)
         val peerDir = dirById[peerId]
@@ -1098,18 +1545,23 @@ class MainViewModel(
         val preview = if (conv.lastMessageCiphertext.isBlank()) {
             "Encrypted channel ready"
         } else if (keys != null && peerPubKey.isNotBlank()) {
-            val rawDecrypted = cryptoEngine.decryptMessage(
-                ciphertextBase64 = conv.lastMessageCiphertext,
-                ivBase64 = conv.lastMessageIv,
-                myPrivateKey = keys.keyPair.private,
-                peerPublicKeyBase64 = peerPubKey,
-                conversationId = conv.id,
-                senderId = conv.lastMessageSenderId
-            ).getOrNull()
-            if (rawDecrypted == null) {
-                "Encrypted message"
-            } else {
-                RichMessageCodec.previewLabel(RichMessageCodec.decode(rawDecrypted))
+            val cacheKey = "${conv.id}|${conv.lastMessageSenderId}|${conv.lastMessageIv}|${conv.lastMessageCiphertext.hashCode()}|$peerPubKey|${keys.publicKeyBase64}"
+            previewCache.get(cacheKey) ?: run {
+                val rawDecrypted = cryptoEngine.decryptMessage(
+                    ciphertextBase64 = conv.lastMessageCiphertext,
+                    ivBase64 = conv.lastMessageIv,
+                    myPrivateKey = keys.keyPair.private,
+                    peerPublicKeyBase64 = peerPubKey,
+                    conversationId = conv.id,
+                    senderId = conv.lastMessageSenderId
+                ).getOrNull()
+                if (rawDecrypted == null) {
+                    "Encrypted message"
+                } else {
+                    val computed = RichMessageCodec.previewLabel(RichMessageCodec.decode(rawDecrypted))
+                    previewCache.put(cacheKey, computed)
+                    computed
+                }
             }
         } else {
             "Encrypted message"
@@ -1129,7 +1581,9 @@ class MainViewModel(
             lastMessagePreview = preview,
             isLastMessageEncrypted = conv.lastMessageCiphertext.isNotBlank(),
             isLastMessageMine = conv.lastMessageSenderId == currentUserId && conv.lastMessageCiphertext.isNotBlank(),
-            isLastMessageReadByPeer = false
+            isLastMessageReadByPeer = false,
+            messageCount = stats?.totalCount ?: 0,
+            unreadCount = stats?.unreadCount ?: 0
         )
     }
 

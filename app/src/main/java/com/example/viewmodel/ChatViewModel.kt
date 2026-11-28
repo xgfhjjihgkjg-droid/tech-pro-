@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.crypto.CryptoEngine
 import com.example.crypto.IdentityKeyBundle
+import com.example.data.BoundedLruCache
 import com.example.data.ChatRepository
 import com.example.data.Conversation
 import com.example.data.DecryptedMessageUi
@@ -18,8 +19,10 @@ import com.example.data.ScheduledMessageItem
 import com.example.data.ScheduledMessageManager
 import com.example.data.UiState
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.util.Collections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -118,37 +122,64 @@ class ChatViewModel(
                 initialValue = emptyList()
             )
 
-    private val nowTickerFlow = flow {
-        while (true) {
-            emit(System.currentTimeMillis())
-            delay(5_000L)
-        }
-    }
+    private val decryptedCache = BoundedLruCache<String, DecryptedMessageUi>(600)
+    private val markedReadIds = Collections.synchronizedSet(HashSet<String>())
+    private val deletedExpiredIds = Collections.synchronizedSet(HashSet<String>())
 
-    val messagesState: StateFlow<UiState<List<DecryptedMessageUi>>> = combine(
-        repository.observeMessages(conversationId, currentUserId),
-        peerProfile,
-        _keyBundle,
-        privateAccount,
-        nowTickerFlow
-    ) { rawMessages, peer, keys, account, nowMillis ->
-        val expired = rawMessages.filter { msg ->
-            msg.expiresAtMillis != null && msg.expiresAtMillis <= nowMillis
-        }
-        if (expired.isNotEmpty()) {
-            expired.filter { it.senderId == currentUserId && it.id.isNotBlank() }.forEach { exp ->
-                viewModelScope.launch {
-                    repository.deleteExpiredConversationMessageSilently(conversationId, exp.id)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val rawMessagesWithTick = repository.observeMessages(conversationId, currentUserId)
+        .flatMapLatest { rawMessages ->
+            val hasExpiring = rawMessages.any { it.expiresAtMillis != null }
+            if (!hasExpiring) {
+                flowOf(rawMessages to 0L)
+            } else {
+                flow {
+                    while (true) {
+                        emit(rawMessages to System.currentTimeMillis())
+                        delay(5_000L)
+                    }
                 }
             }
         }
-        val activeMessages = rawMessages.filter { msg ->
-            msg.expiresAtMillis == null || msg.expiresAtMillis > nowMillis
+
+    val messagesState: StateFlow<UiState<List<DecryptedMessageUi>>> = combine(
+        rawMessagesWithTick,
+        peerProfile,
+        _keyBundle,
+        privateAccount
+    ) { (rawMessages, nowMillis), peer, keys, account ->
+        val activeMessages = if (nowMillis == 0L) {
+            rawMessages
+        } else {
+            val expiredToDelete = ArrayList<EncryptedMessage>()
+            val remaining = ArrayList<EncryptedMessage>(rawMessages.size)
+            for (msg in rawMessages) {
+                val exp = msg.expiresAtMillis
+                if (exp != null && exp <= nowMillis) {
+                    if (msg.senderId == currentUserId && msg.id.isNotBlank() && deletedExpiredIds.add(msg.id)) {
+                        expiredToDelete.add(msg)
+                    }
+                } else {
+                    remaining.add(msg)
+                }
+            }
+            if (expiredToDelete.isNotEmpty()) {
+                viewModelScope.launch {
+                    expiredToDelete.forEach { exp ->
+                        repository.deleteExpiredConversationMessageSilently(conversationId, exp.id)
+                    }
+                }
+            }
+            remaining
         }
+
         val sendReadReceipts = account?.readReceiptsEnabled != false
         if (sendReadReceipts) {
             val unreadFromPeer = activeMessages.filter {
-                it.senderId == peerId && currentUserId !in it.readBy
+                it.senderId == peerId &&
+                    it.id.isNotBlank() &&
+                    currentUserId !in it.readBy &&
+                    markedReadIds.add(it.id)
             }
             if (unreadFromPeer.isNotEmpty()) {
                 viewModelScope.launch {
@@ -156,8 +187,9 @@ class ChatViewModel(
                 }
             }
         }
+        val peerPub = peer?.publicKey.orEmpty()
         val decrypted = activeMessages.map { msg ->
-            decryptSingleMessage(msg, peer?.publicKey.orEmpty(), keys)
+            decryptSingleMessageCached(msg, peerPub, keys)
         }
         UiState.Success(decrypted) as UiState<List<DecryptedMessageUi>>
     }
@@ -532,7 +564,7 @@ class ChatViewModel(
         typingResetJob?.cancel()
     }
 
-    private fun decryptSingleMessage(
+    private fun decryptSingleMessageCached(
         msg: EncryptedMessage,
         currentPeerPubKey: String,
         keys: IdentityKeyBundle?
@@ -558,6 +590,10 @@ class ChatViewModel(
                 payload = RichMessagePayload(type = RichMessageType.TEXT.name, text = "[Peer public key unavailable]")
             )
         }
+        val cacheKey = "${msg.id}|${msg.ciphertext.length}|${msg.ciphertext.hashCode()}|${msg.iv}|$peerKeyToUse|${keys.publicKeyBase64}|${msg.messageType}"
+        decryptedCache.get(cacheKey)?.let { cached ->
+            return if (cached.raw == msg) cached else cached.copy(raw = msg)
+        }
         val result = cryptoEngine.decryptMessage(
             ciphertextBase64 = msg.ciphertext,
             ivBase64 = msg.iv,
@@ -569,12 +605,14 @@ class ChatViewModel(
         return result.fold(
             onSuccess = { decryptedText ->
                 val decodedPayload = RichMessageCodec.decode(decryptedText, msg.messageType)
-                DecryptedMessageUi(
+                val built = DecryptedMessageUi(
                     raw = msg,
                     plaintext = RichMessageCodec.previewLabel(decodedPayload),
                     decryptedSuccessfully = true,
                     payload = decodedPayload
                 )
+                decryptedCache.put(cacheKey, built)
+                built
             },
             onFailure = {
                 DecryptedMessageUi(
@@ -588,7 +626,7 @@ class ChatViewModel(
     }
 
     private fun isEmojiOnlyMessage(text: String): Boolean {
-        val noSpace = text.replace(Regex("\\s+"), "")
+        val noSpace = text.replace(WHITESPACE_REGEX, "")
         if (noSpace.isEmpty() || noSpace.length > 16) return false
         return noSpace.codePoints().allMatch { cp ->
             cp > 0x2000 && !Character.isLetterOrDigit(cp)
@@ -608,5 +646,6 @@ class ChatViewModel(
     private companion object {
         const val TAG = "ChatVM"
         const val STOP_TIMEOUT_MS = 5000L
+        val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

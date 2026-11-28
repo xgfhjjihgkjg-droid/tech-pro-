@@ -151,6 +151,18 @@ class ScheduledMessageManager(context: Context) {
         cancelBackgroundTriggers(id)
     }
 
+    suspend fun clearAllScheduledForOwner(ownerUid: String) {
+        if (ownerUid.isBlank()) return
+        val removedIds = mutableListOf<String>()
+        appContext.scheduledMessagesStore.edit { prefs ->
+            val all = ScheduledMessageSerializer.decodeList(prefs[Keys.QUEUE_JSON])
+            removedIds.addAll(all.filter { it.ownerUid == ownerUid }.map { it.id })
+            val remaining = all.filterNot { it.ownerUid == ownerUid }
+            prefs[Keys.QUEUE_JSON] = ScheduledMessageSerializer.encodeList(remaining)
+        }
+        removedIds.forEach { cancelBackgroundTriggers(it) }
+    }
+
     suspend fun markStatus(id: String, status: ScheduledMessageStatus, error: String? = null) {
         appContext.scheduledMessagesStore.edit { prefs ->
             val list = ScheduledMessageSerializer.decodeList(prefs[Keys.QUEUE_JSON]).toMutableList()

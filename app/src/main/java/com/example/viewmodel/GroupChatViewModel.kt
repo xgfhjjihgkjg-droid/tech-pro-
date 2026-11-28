@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.crypto.CryptoEngine
 import com.example.crypto.IdentityKeyBundle
+import com.example.data.BoundedLruCache
 import com.example.data.ChatRepository
 import com.example.data.DecryptedGroupMessageUi
 import com.example.data.DirectoryUser
@@ -21,6 +22,7 @@ import com.example.data.UiState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,12 +30,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.Collections
 
 class GroupChatViewModel(
     private val repository: ChatRepository,
@@ -172,34 +176,61 @@ class GroupChatViewModel(
             initialValue = null
         )
 
-    private val nowTickerFlow = flow {
-        while (true) {
-            emit(System.currentTimeMillis())
-            delay(5_000L)
-        }
-    }
+    private val decryptedGroupCache = BoundedLruCache<String, DecryptedGroupMessageUi>(600)
+    private val markedReadIds = Collections.synchronizedSet(HashSet<String>())
+    private val deletedExpiredIds = Collections.synchronizedSet(HashSet<String>())
 
-    val messagesState: StateFlow<UiState<List<DecryptedGroupMessageUi>>> = combine(
-        repository.observeGroupMessages(groupId, currentUserId),
-        groupSecretKeyBase64,
-        privateAccount,
-        group,
-        nowTickerFlow
-    ) { rawMessages, secretKey, account, currentGroup, nowMillis ->
-        val expired = rawMessages.filter { msg ->
-            msg.expiresAtMillis != null && msg.expiresAtMillis <= nowMillis
-        }
-        if (expired.isNotEmpty()) {
-            val isAdmin = currentGroup?.isAdmin(currentUserId) == true
-            expired.filter { (it.senderId == currentUserId || isAdmin) && it.id.isNotBlank() }.forEach { exp ->
-                viewModelScope.launch {
-                    repository.deleteExpiredGroupMessageSilently(groupId, exp.id)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val rawGroupMessagesWithTick = repository.observeGroupMessages(groupId, currentUserId)
+        .flatMapLatest { rawMessages ->
+            val hasExpiring = rawMessages.any { it.expiresAtMillis != null }
+            if (!hasExpiring) {
+                flowOf(rawMessages to 0L)
+            } else {
+                flow {
+                    while (true) {
+                        emit(rawMessages to System.currentTimeMillis())
+                        delay(5_000L)
+                    }
                 }
             }
         }
-        val activeRaw = rawMessages.filter { msg ->
-            msg.expiresAtMillis == null || msg.expiresAtMillis > nowMillis
+
+    val messagesState: StateFlow<UiState<List<DecryptedGroupMessageUi>>> = combine(
+        rawGroupMessagesWithTick,
+        groupSecretKeyBase64,
+        privateAccount,
+        group
+    ) { (rawMessages, nowMillis), secretKey, account, currentGroup ->
+        val activeRaw = if (nowMillis == 0L) {
+            rawMessages
+        } else {
+            val isAdmin = currentGroup?.isAdmin(currentUserId) == true
+            val expiredToDelete = ArrayList<GroupMessage>()
+            val remaining = ArrayList<GroupMessage>(rawMessages.size)
+            for (msg in rawMessages) {
+                val exp = msg.expiresAtMillis
+                if (exp != null && exp <= nowMillis) {
+                    if ((msg.senderId == currentUserId || isAdmin) &&
+                        msg.id.isNotBlank() &&
+                        deletedExpiredIds.add(msg.id)
+                    ) {
+                        expiredToDelete.add(msg)
+                    }
+                } else {
+                    remaining.add(msg)
+                }
+            }
+            if (expiredToDelete.isNotEmpty()) {
+                viewModelScope.launch {
+                    expiredToDelete.forEach { exp ->
+                        repository.deleteExpiredGroupMessageSilently(groupId, exp.id)
+                    }
+                }
+            }
+            remaining
         }
+
         val joinedAt = currentGroup?.memberJoinedAt?.get(currentUserId) ?: 0L
         val visibleMessages = if (joinedAt > 0L) {
             activeRaw.filter { msg ->
@@ -210,7 +241,12 @@ class GroupChatViewModel(
             activeRaw
         }
         if (account?.readReceiptsEnabled != false) {
-            val unread = visibleMessages.filter { it.senderId != currentUserId && currentUserId !in it.readBy }
+            val unread = visibleMessages.filter {
+                it.senderId != currentUserId &&
+                    it.id.isNotBlank() &&
+                    currentUserId !in it.readBy &&
+                    markedReadIds.add(it.id)
+            }
             if (unread.isNotEmpty()) {
                 viewModelScope.launch {
                     repository.markGroupMessagesAsRead(groupId, unread)
@@ -218,7 +254,7 @@ class GroupChatViewModel(
             }
         }
         val decrypted = visibleMessages.map { msg ->
-            decryptGroupMessage(msg, secretKey)
+            decryptGroupMessageCached(msg, secretKey)
         }
         UiState.Success(decrypted) as UiState<List<DecryptedGroupMessageUi>>
     }
@@ -694,7 +730,7 @@ class GroupChatViewModel(
         _actionMessage.value = null
     }
 
-    private fun decryptGroupMessage(msg: GroupMessage, secretKey: String?): DecryptedGroupMessageUi {
+    private fun decryptGroupMessageCached(msg: GroupMessage, secretKey: String?): DecryptedGroupMessageUi {
         if (secretKey.isNullOrBlank()) {
             return DecryptedGroupMessageUi(
                 raw = msg,
@@ -702,6 +738,10 @@ class GroupChatViewModel(
                 decryptedSuccessfully = false,
                 payload = RichMessagePayload(type = RichMessageType.TEXT.name, text = "Decrypting group message...")
             )
+        }
+        val cacheKey = "${msg.id}|${msg.ciphertext.length}|${msg.ciphertext.hashCode()}|${msg.iv}|${secretKey.hashCode()}|${msg.messageType}"
+        decryptedGroupCache.get(cacheKey)?.let { cached ->
+            return if (cached.raw == msg) cached else cached.copy(raw = msg)
         }
         val result = cryptoEngine.decryptWithGroupKey(
             ciphertextBase64 = msg.ciphertext,
@@ -713,12 +753,14 @@ class GroupChatViewModel(
         return result.fold(
             onSuccess = { decryptedText ->
                 val decoded = RichMessageCodec.decode(decryptedText, msg.messageType)
-                DecryptedGroupMessageUi(
+                val built = DecryptedGroupMessageUi(
                     raw = msg,
                     plaintext = RichMessageCodec.previewLabel(decoded),
                     decryptedSuccessfully = true,
                     payload = decoded
                 )
+                decryptedGroupCache.put(cacheKey, built)
+                built
             },
             onFailure = {
                 DecryptedGroupMessageUi(
@@ -732,7 +774,7 @@ class GroupChatViewModel(
     }
 
     private fun isEmojiOnlyMessage(text: String): Boolean {
-        val noSpace = text.replace(Regex("\\s+"), "")
+        val noSpace = text.replace(WHITESPACE_REGEX, "")
         if (noSpace.isEmpty() || noSpace.length > 16) return false
         return noSpace.codePoints().allMatch { cp ->
             cp > 0x2000 && !Character.isLetterOrDigit(cp)
@@ -752,5 +794,6 @@ class GroupChatViewModel(
     private companion object {
         const val TAG = "GroupChatVM"
         const val STOP_TIMEOUT_MS = 5000L
+        val WHITESPACE_REGEX = Regex("\\s+")
     }
 }

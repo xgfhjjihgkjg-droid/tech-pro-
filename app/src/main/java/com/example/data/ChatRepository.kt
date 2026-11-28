@@ -1,33 +1,47 @@
 package com.example.data
 
 import android.content.Context
+import android.net.Uri
 import com.example.R
 import com.example.crypto.CryptoEngine
 import com.example.crypto.IdentityKeyBundle
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.auth
+import com.google.firebase.auth.userProfileChangeRequest
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
+import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
+import com.google.firebase.storage.StorageMetadata
+import com.google.firebase.storage.storage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 class ChatRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val storageProvider: () -> FirebaseStorage = { Firebase.storage }
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
@@ -77,6 +91,33 @@ class ChatRepository(
                     logAndRethrowFlowError(error, OperationType.GET, path)
                 }
         )
+    }
+
+    fun observeDirectoryUsersByIds(uids: List<String>): Flow<Map<String, DirectoryUser>> {
+        val cleanIds = uids.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(30)
+        if (cleanIds.isEmpty() || auth.currentUser == null) {
+            return flowOf(emptyMap())
+        }
+        val perUserFlows = cleanIds.map { targetUid ->
+            db.collection("directory").document(targetUid)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObject(
+                        DirectoryUser::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )?.let { targetUid to it }
+                }
+                .catch { error ->
+                    val root = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (root == null && error is CancellationException) throw error
+                    emit(null)
+                }
+        }
+        return combine(perUserFlows) { entries ->
+            entries.filterNotNull().toMap()
+        }
     }
 
     suspend fun getDirectoryUsersByIds(uids: List<String>): Map<String, DirectoryUser> {
@@ -149,6 +190,11 @@ class ChatRepository(
                     "statusMessage" to "End-to-end encrypted on ToKer",
                     "statusMood" to "Available",
                     "discoverable" to true,
+                    "accountStatus" to AccountStatus.ACTIVE.name,
+                    "verifiedBadge" to false,
+                    "adminNote" to "",
+                    "signInCount" to 1L,
+                    "lastLoginAt" to FieldValue.serverTimestamp(),
                     "lastSeenVisibility" to PrivacyAudience.EVERYONE.name,
                     "photoVisibility" to PrivacyAudience.EVERYONE.name,
                     "statusVisibility" to PrivacyAudience.EVERYONE.name,
@@ -158,7 +204,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 dirRef.set(payload).await()
-            } else {
+            } else if (existingDir.getString("accountStatus") != AccountStatus.SUSPENDED.name) {
                 val updates = mutableMapOf<String, Any>(
                     "displayName" to (existingDir.getString("displayName")?.takeIf { it.isNotBlank() } ?: safeName),
                     "handle" to (existingDir.getString("handle") ?: handle),
@@ -168,6 +214,8 @@ class ChatRepository(
                     "statusMessage" to (existingDir.getString("statusMessage") ?: "End-to-end encrypted on ToKer"),
                     "statusMood" to (existingDir.getString("statusMood") ?: "Available"),
                     "discoverable" to (existingDir.getBoolean("discoverable") ?: true),
+                    "signInCount" to FieldValue.increment(1L),
+                    "lastLoginAt" to FieldValue.serverTimestamp(),
                     "lastSeenVisibility" to (existingDir.getString("lastSeenVisibility") ?: PrivacyAudience.EVERYONE.name),
                     "photoVisibility" to (existingDir.getString("photoVisibility") ?: PrivacyAudience.EVERYONE.name),
                     "statusVisibility" to (existingDir.getString("statusVisibility") ?: PrivacyAudience.EVERYONE.name),
@@ -176,7 +224,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 val storedPhoto = existingDir.getString("photoUrl")
-                if (!photoUrl.isNullOrBlank() && photoUrl.take(500) != storedPhoto) {
+                if (storedPhoto.isNullOrBlank() && !photoUrl.isNullOrBlank()) {
                     updates["photoUrl"] = photoUrl.take(500)
                 }
                 dirRef.update(updates).await()
@@ -201,12 +249,40 @@ class ChatRepository(
                 ).filterValues { it != null }
                 privRef.set(privPayload).await()
             }
+
+            ensureBootstrapAdminRoleIfEligible(safeName)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, "$dirPath | $privPath")
             Result.failure(e)
+        }
+    }
+
+    suspend fun ensureBootstrapAdminRoleIfEligible(displayName: String = "Super Admin") {
+        val currentUser = auth.currentUser ?: return
+        val email = currentUser.email?.trim() ?: return
+        if (!currentUser.isEmailVerified || !email.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true)) {
+            return
+        }
+        val uid = currentUser.uid
+        val adminRef = db.collection("admins").document(uid)
+        runCatching {
+            val snap = adminRef.get().await()
+            if (!snap.exists()) {
+                adminRef.set(
+                    mapOf(
+                        "uid" to uid,
+                        "email" to email.take(200),
+                        "displayName" to displayName.trim().ifBlank { "Super Admin" }.take(60),
+                        "role" to "SUPER_ADMIN",
+                        "grantedBy" to uid,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
         }
     }
 
@@ -285,6 +361,131 @@ class ChatRepository(
         }
     }
 
+    suspend fun uploadProfilePictureToStorage(jpegBytes: ByteArray): Result<String> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Unauthenticated"))
+        if (jpegBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Selected profile image is empty."))
+        }
+        val dirPath = "directory/$uid"
+        return try {
+            val storage = storageProvider()
+            val fileName = "avatar_${System.currentTimeMillis()}.jpg"
+            val ref = storage.reference
+                .child("profile_pictures")
+                .child(uid)
+                .child(fileName)
+            val metadata = StorageMetadata.Builder()
+                .setContentType("image/jpeg")
+                .setCacheControl("public,max-age=86400")
+                .build()
+            ref.putBytes(jpegBytes, metadata).await()
+            val downloadUrl = ref.downloadUrl.await().toString().take(500)
+
+            db.collection("directory").document(uid).update(
+                mapOf(
+                    "photoUrl" to downloadUrl,
+                    "avatarBase64" to null,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            syncConversationPhotoForUser(uid, downloadUrl)
+            runCatching {
+                val request = userProfileChangeRequest {
+                    photoUri = Uri.parse(downloadUrl)
+                }
+                auth.currentUser?.updateProfile(request)?.await()
+            }
+            Result.success(downloadUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: StorageException) {
+            val hint = when (e.errorCode) {
+                StorageException.ERROR_BUCKET_NOT_FOUND,
+                StorageException.ERROR_PROJECT_NOT_FOUND,
+                StorageException.ERROR_NOT_AUTHORIZED ->
+                    "Firebase Storage is not configured or authorized yet. Enable Firebase Storage & rules in the Firebase Console."
+                else -> e.message ?: "Firebase Storage upload failed."
+            }
+            Result.failure(IllegalStateException(hint, e))
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, dirPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteMyAccountAndData(): Result<Unit> {
+        val currentUser = auth.currentUser
+            ?: return Result.failure(IllegalStateException("Unauthenticated"))
+        val uid = currentUser.uid
+        return try {
+            runCatching {
+                db.collection("directory").document(uid).update(
+                    mapOf(
+                        "presence" to PresenceStatus.OFFLINE.name,
+                        "lastSeenAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            runCatching {
+                db.collection("users").document(uid)
+                    .collection("private").document("backup")
+                    .delete()
+                    .await()
+            }
+            runCatching {
+                db.collection("users").document(uid)
+                    .collection("private").document("account")
+                    .delete()
+                    .await()
+            }
+            runCatching {
+                db.collection("directory").document(uid)
+                    .delete()
+                    .await()
+            }
+            currentUser.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseAuthRecentLoginRequiredException) {
+            Result.failure(
+                IllegalStateException(
+                    "REAUTH_REQUIRED: For your security, please sign back in and immediately confirm Delete Account.",
+                    e
+                )
+            )
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, "directory/$uid")
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun syncConversationPhotoForUser(uid: String, newPhotoUrl: String?) {
+        runCatching {
+            val convs = db.collection("conversations")
+                .whereArrayContains("participantIds", uid)
+                .get()
+                .await()
+            for (doc in convs.documents) {
+                val peerAId = doc.getString("peerAId")
+                val peerBId = doc.getString("peerBId")
+                val field = when (uid) {
+                    peerAId -> "peerAPhotoUrl"
+                    peerBId -> "peerBPhotoUrl"
+                    else -> null
+                } ?: continue
+                doc.reference.update(
+                    mapOf(
+                        field to newPhotoUrl?.take(500),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+        }
+    }
+
     suspend fun updateMyProfileControls(
         displayName: String,
         handle: String,
@@ -297,7 +498,8 @@ class ChatRepository(
         readReceiptsEnabled: Boolean,
         lastSeenVisibility: PrivacyAudience = PrivacyAudience.EVERYONE,
         photoVisibility: PrivacyAudience = PrivacyAudience.EVERYONE,
-        statusVisibility: PrivacyAudience = PrivacyAudience.EVERYONE
+        statusVisibility: PrivacyAudience = PrivacyAudience.EVERYONE,
+        photoUrl: String? = null
     ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Unauthenticated"))
         val dirPath = "directory/$uid"
@@ -327,10 +529,19 @@ class ChatRepository(
             if (clearAvatar) {
                 dirUpdates["avatarBase64"] = null
                 dirUpdates["photoUrl"] = null
+            } else if (!photoUrl.isNullOrBlank()) {
+                dirUpdates["photoUrl"] = photoUrl.take(500)
+                dirUpdates["avatarBase64"] = null
             } else if (!avatarBase64.isNullOrBlank()) {
                 dirUpdates["avatarBase64"] = avatarBase64.take(160_000)
             }
             db.collection("directory").document(uid).update(dirUpdates).await()
+
+            if (clearAvatar) {
+                syncConversationPhotoForUser(uid, null)
+            } else if (!photoUrl.isNullOrBlank()) {
+                syncConversationPhotoForUser(uid, photoUrl.take(500))
+            }
 
             db.collection("users").document(uid)
                 .collection("private").document("account")
@@ -423,7 +634,7 @@ class ChatRepository(
     ): Result<DirectoryUser> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Unauthenticated"))
         val clean = query.trim()
-        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Enter a handle (@user) or user UID."))
+        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Enter a handle (@user), phone number, or user UID."))
         return try {
             var matched: DirectoryUser? = null
             if (!clean.startsWith("@") && clean.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
@@ -439,12 +650,14 @@ class ChatRepository(
                     .await()
                     .toObjects(DirectoryUser::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 val normalized = clean.lowercase()
+                val queryPhoneHash = ContactSyncHelper.hashPhoneForDirectory(clean)
                 matched = dirDocs.firstOrNull {
                     it.uid != uid && (
                         it.handle.lowercase() == normalized ||
                             it.handle.lowercase() == "@$normalized" ||
                             it.displayName.lowercase() == normalized ||
-                            it.handle.lowercase().contains(normalized)
+                            it.handle.lowercase().contains(normalized) ||
+                            (queryPhoneHash != null && it.phoneHash == queryPhoneHash)
                         )
                 }
             }
@@ -465,6 +678,70 @@ class ChatRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, "directory")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun bindMyPhoneNumber(rawPhoneNumber: String): Result<String> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Unauthenticated"))
+        val normalized = ContactSyncHelper.normalizeE164OrDigits(rawPhoneNumber)
+        if (!ContactSyncHelper.isValidE164PhoneNumber(normalized)) {
+            return Result.failure(
+                IllegalArgumentException("Enter a valid phone number in international E.164 format (e.g. +15550109999).")
+            )
+        }
+        val phoneHash = ContactSyncHelper.hashPhoneForDirectory(normalized)
+            ?: return Result.failure(IllegalArgumentException("Invalid phone number."))
+        return try {
+            db.collection("directory").document(uid)
+                .update(
+                    mapOf(
+                        "phoneHash" to phoneHash,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            db.collection("users").document(uid)
+                .collection("private").document("account")
+                .update(
+                    mapOf(
+                        "phoneNumber" to normalized.take(32),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            Result.success(normalized)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "directory/$uid | users/$uid/private/account")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun mergeSyncedContactIds(
+        matchedUids: List<String>,
+        currentSaved: List<String>
+    ): Result<Int> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Unauthenticated"))
+        val cleanMatched = matchedUids.filter { it.isNotBlank() && it != uid }.distinct()
+        if (cleanMatched.isEmpty()) return Result.success(0)
+        val newlyAddedCount = cleanMatched.count { it !in currentSaved }
+        if (newlyAddedCount == 0) return Result.success(0)
+        val updated = (currentSaved + cleanMatched).distinct().take(500)
+        val path = "users/$uid/private/account"
+        return try {
+            db.collection("users").document(uid)
+                .collection("private").document("account")
+                .update(
+                    mapOf(
+                        "savedContactIds" to updated,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            Result.success(newlyAddedCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }
@@ -1008,20 +1285,23 @@ class ChatRepository(
         unreadMessages: List<EncryptedMessage>
     ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
-        if (unreadMessages.isEmpty()) return Result.success(Unit)
+        val targets = unreadMessages.filter { uid !in it.readBy && it.id.isNotBlank() }
+        if (targets.isEmpty()) return Result.success(Unit)
         return try {
-            unreadMessages.forEach { msg ->
-                if (uid !in msg.readBy && msg.id.isNotBlank()) {
+            val convMessagesRef = db.collection("conversations").document(conversationId).collection("messages")
+            for (chunk in targets.chunked(BATCH_CHUNK_SIZE)) {
+                val batch = db.batch()
+                for (msg in chunk) {
                     val updatedReadBy = (msg.readBy + uid).distinct().take(2)
-                    db.collection("conversations").document(conversationId)
-                        .collection("messages").document(msg.id)
-                        .update(
-                            mapOf(
-                                "readBy" to updatedReadBy,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
+                    batch.update(
+                        convMessagesRef.document(msg.id),
+                        mapOf(
+                            "readBy" to updatedReadBy,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
                 }
+                batch.commit().await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1222,12 +1502,10 @@ class ChatRepository(
                 .await()
 
             convRef.delete().await()
-            msgsSnap.documents.forEach { doc ->
-                runCatching { doc.reference.delete().await() }
-            }
-            typingSnap.documents.forEach { doc ->
-                runCatching { doc.reference.delete().await() }
-            }
+            val refsToDelete = ArrayList<DocumentReference>(msgsSnap.size() + typingSnap.size())
+            msgsSnap.documents.forEach { refsToDelete.add(it.reference) }
+            typingSnap.documents.forEach { refsToDelete.add(it.reference) }
+            deleteDocumentsInBatches(refsToDelete)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1363,18 +1641,24 @@ class ChatRepository(
             val groupRef = db.collection("groups").document(groupId)
             groupRef.set(groupPayload).await()
 
-            wrappedMemberKeys.forEach { (memberId, pair) ->
-                val keyPayload = mapOf(
-                    "memberId" to memberId,
-                    "participantIds" to cleanMembers,
-                    "granterId" to uid,
-                    "granterPublicKey" to granterPublicKey,
-                    "wrappedKeyCiphertext" to pair.first,
-                    "wrappedKeyIv" to pair.second,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                groupRef.collection("memberKeys").document(memberId).set(keyPayload).await()
+            if (wrappedMemberKeys.isNotEmpty()) {
+                for (chunk in wrappedMemberKeys.entries.chunked(BATCH_CHUNK_SIZE)) {
+                    val batch = db.batch()
+                    for ((memberId, pair) in chunk) {
+                        val keyPayload = mapOf(
+                            "memberId" to memberId,
+                            "participantIds" to cleanMembers,
+                            "granterId" to uid,
+                            "granterPublicKey" to granterPublicKey,
+                            "wrappedKeyCiphertext" to pair.first,
+                            "wrappedKeyIv" to pair.second,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.set(groupRef.collection("memberKeys").document(memberId), keyPayload)
+                    }
+                    batch.commit().await()
+                }
             }
             Result.success(groupId)
         } catch (e: CancellationException) {
@@ -1406,18 +1690,24 @@ class ChatRepository(
             }
             groupRef.update(updates).await()
 
-            newWrappedKeys.forEach { (memberId, pair) ->
-                val keyPayload = mapOf(
-                    "memberId" to memberId,
-                    "participantIds" to cleanMembers,
-                    "granterId" to uid,
-                    "granterPublicKey" to granterPublicKey,
-                    "wrappedKeyCiphertext" to pair.first,
-                    "wrappedKeyIv" to pair.second,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                groupRef.collection("memberKeys").document(memberId).set(keyPayload).await()
+            if (newWrappedKeys.isNotEmpty()) {
+                for (chunk in newWrappedKeys.entries.chunked(BATCH_CHUNK_SIZE)) {
+                    val batch = db.batch()
+                    for ((memberId, pair) in chunk) {
+                        val keyPayload = mapOf(
+                            "memberId" to memberId,
+                            "participantIds" to cleanMembers,
+                            "granterId" to uid,
+                            "granterPublicKey" to granterPublicKey,
+                            "wrappedKeyCiphertext" to pair.first,
+                            "wrappedKeyIv" to pair.second,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.set(groupRef.collection("memberKeys").document(memberId), keyPayload)
+                    }
+                    batch.commit().await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1786,20 +2076,23 @@ class ChatRepository(
         unreadMessages: List<GroupMessage>
     ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
-        if (unreadMessages.isEmpty()) return Result.success(Unit)
+        val targets = unreadMessages.filter { uid !in it.readBy && it.id.isNotBlank() }
+        if (targets.isEmpty()) return Result.success(Unit)
         return try {
-            unreadMessages.forEach { msg ->
-                if (uid !in msg.readBy && msg.id.isNotBlank()) {
+            val grpMessagesRef = db.collection("groups").document(groupId).collection("messages")
+            for (chunk in targets.chunked(BATCH_CHUNK_SIZE)) {
+                val batch = db.batch()
+                for (msg in chunk) {
                     val updated = (msg.readBy + uid).distinct().take(50)
-                    db.collection("groups").document(groupId)
-                        .collection("messages").document(msg.id)
-                        .update(
-                            mapOf(
-                                "readBy" to updated,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
+                    batch.update(
+                        grpMessagesRef.document(msg.id),
+                        mapOf(
+                            "readBy" to updated,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
                 }
+                batch.commit().await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1913,12 +2206,10 @@ class ChatRepository(
                 .await()
 
             groupRef.delete().await()
-            msgsSnap.documents.forEach { doc ->
-                runCatching { doc.reference.delete().await() }
-            }
-            keysSnap.documents.forEach { doc ->
-                runCatching { doc.reference.delete().await() }
-            }
+            val refsToDelete = ArrayList<DocumentReference>(msgsSnap.size() + keysSnap.size())
+            msgsSnap.documents.forEach { refsToDelete.add(it.reference) }
+            keysSnap.documents.forEach { refsToDelete.add(it.reference) }
+            deleteDocumentsInBatches(refsToDelete)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2106,9 +2397,7 @@ class ChatRepository(
                 .whereArrayContains("participantIds", uid)
                 .get()
                 .await()
-            candSnap.documents.forEach { doc ->
-                runCatching { doc.reference.delete().await() }
-            }
+            deleteDocumentsInBatches(candSnap.documents.map { it.reference })
             callRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -2122,17 +2411,580 @@ class ChatRepository(
     suspend fun clearMyCallHistory(calls: List<CallSession>): Result<Int> {
         return try {
             requireUserId()
-            var deletedCount = 0
-            calls.filter { it.id.isNotBlank() && it.statusEnum != CallStatus.RINGING }.forEach { call ->
-                if (deleteCallSession(call.id).isSuccess) {
-                    deletedCount++
-                }
+            val deletable = calls.filter { it.id.isNotBlank() && it.statusEnum != CallStatus.RINGING }
+            if (deletable.isEmpty()) return Result.success(0)
+            val results = coroutineScope {
+                deletable.map { call -> async { deleteCallSession(call.id).isSuccess } }.awaitAll()
             }
-            Result.success(deletedCount)
+            Result.success(results.count { it })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    // --- 5. ADMIN PANEL: TRACKING, MODERATION & AUDIT LOGS ---
+
+    fun observeMyAdminRole(userId: String): Flow<AdminRole?> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "admins/$userId"
+        emitAll(
+            db.collection("admins").document(userId)
+                .snapshots()
+                .map { snapshot ->
+                    if (!snapshot.exists()) null
+                    else snapshot.toObject(
+                        AdminRole::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    logAndRethrowFlowError(error, OperationType.GET, path)
+                }
+        )
+    }
+
+    fun observeAllDirectoryUsersForAdmin(): Flow<List<DirectoryUser>> = flow {
+        requireUserId()
+        val path = "directory"
+        emitAll(
+            db.collection("directory")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        DirectoryUser::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.lastSeenAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    logAndRethrowFlowError(error, OperationType.LIST, path)
+                }
+        )
+    }
+
+    fun observeAllAdminRoles(): Flow<List<AdminRole>> = flow {
+        requireUserId()
+        val path = "admins"
+        emitAll(
+            db.collection("admins")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        AdminRole::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedBy { it.displayName.lowercase() }
+                }
+                .catch { error ->
+                    logAndRethrowFlowError(error, OperationType.LIST, path)
+                }
+        )
+    }
+
+    fun observeAdminAuditLogs(): Flow<List<AdminAuditLog>> = flow {
+        requireUserId()
+        val path = "admin_audit_logs"
+        emitAll(
+            db.collection("admin_audit_logs")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(100)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        AdminAuditLog::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    logAndRethrowFlowError(error, OperationType.LIST, path)
+                }
+        )
+    }
+
+    suspend fun adminSetAccountStatus(
+        targetUser: DirectoryUser,
+        newStatus: AccountStatus,
+        reason: String = ""
+    ): Result<Unit> {
+        val path = "directory/${targetUser.uid}"
+        return try {
+            requireUserId()
+            require(targetUser.uid.isNotBlank())
+            val updates = mutableMapOf<String, Any>(
+                "accountStatus" to newStatus.name,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (newStatus == AccountStatus.SUSPENDED) {
+                updates["presence"] = PresenceStatus.OFFLINE.name
+            }
+            db.collection("directory").document(targetUser.uid).update(updates).await()
+            val action = if (newStatus == AccountStatus.SUSPENDED) "SUSPEND_USER" else "REACTIVATE_USER"
+            val details = reason.trim().ifBlank {
+                if (newStatus == AccountStatus.SUSPENDED) "Account suspended by admin" else "Account reactivated by admin"
+            }
+            writeAdminAuditLog(targetUser.uid, targetUser.displayName, action, details)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminSetVerifiedBadge(targetUser: DirectoryUser, verified: Boolean): Result<Unit> {
+        val path = "directory/${targetUser.uid}"
+        return try {
+            requireUserId()
+            require(targetUser.uid.isNotBlank())
+            db.collection("directory").document(targetUser.uid).update(
+                mapOf(
+                    "verifiedBadge" to verified,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            writeAdminAuditLog(
+                targetUid = targetUser.uid,
+                targetName = targetUser.displayName,
+                action = if (verified) "GRANT_VERIFIED" else "REVOKE_VERIFIED",
+                details = if (verified) "Verified badge granted" else "Verified badge removed"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminSetDiscoverable(targetUser: DirectoryUser, discoverable: Boolean): Result<Unit> {
+        val path = "directory/${targetUser.uid}"
+        return try {
+            requireUserId()
+            require(targetUser.uid.isNotBlank())
+            db.collection("directory").document(targetUser.uid).update(
+                mapOf(
+                    "discoverable" to discoverable,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            writeAdminAuditLog(
+                targetUid = targetUser.uid,
+                targetName = targetUser.displayName,
+                action = if (discoverable) "SHOW_IN_DIRECTORY" else "HIDE_FROM_DIRECTORY",
+                details = if (discoverable) "Directory visibility enabled" else "Hidden from public directory"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminForceOffline(targetUser: DirectoryUser): Result<Unit> {
+        val path = "directory/${targetUser.uid}"
+        return try {
+            requireUserId()
+            require(targetUser.uid.isNotBlank())
+            db.collection("directory").document(targetUser.uid).update(
+                mapOf(
+                    "presence" to PresenceStatus.OFFLINE.name,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            writeAdminAuditLog(
+                targetUid = targetUser.uid,
+                targetName = targetUser.displayName,
+                action = "FORCE_OFFLINE",
+                details = "Presence set to OFFLINE by admin"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminUpdateNote(targetUser: DirectoryUser, note: String): Result<Unit> {
+        val path = "directory/${targetUser.uid}"
+        return try {
+            requireUserId()
+            require(targetUser.uid.isNotBlank())
+            val cleanNote = note.trim().take(300)
+            db.collection("directory").document(targetUser.uid).update(
+                mapOf(
+                    "adminNote" to cleanNote,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            writeAdminAuditLog(
+                targetUid = targetUser.uid,
+                targetName = targetUser.displayName,
+                action = "UPDATE_ADMIN_NOTE",
+                details = if (cleanNote.isEmpty()) "Cleared admin note" else "Updated note (${cleanNote.take(80)})"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminGrantRole(targetUser: DirectoryUser, role: String = "MODERATOR"): Result<Unit> {
+        val path = "admins/${targetUser.uid}"
+        return try {
+            val adminUid = requireUserId()
+            require(targetUser.uid.isNotBlank())
+            val cleanRole = if (role == "SUPER_ADMIN") "SUPER_ADMIN" else "MODERATOR"
+            db.collection("admins").document(targetUser.uid).set(
+                mapOf(
+                    "uid" to targetUser.uid,
+                    "email" to targetUser.handle.take(200),
+                    "displayName" to targetUser.displayName.trim().ifBlank { "Moderator" }.take(60),
+                    "role" to cleanRole,
+                    "grantedBy" to adminUid,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            writeAdminAuditLog(
+                targetUid = targetUser.uid,
+                targetName = targetUser.displayName,
+                action = "GRANT_ADMIN_ROLE",
+                details = "Granted role: $cleanRole"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminRevokeRole(targetUid: String, targetName: String): Result<Unit> {
+        val path = "admins/$targetUid"
+        return try {
+            val adminUid = requireUserId()
+            require(targetUid.isNotBlank() && targetUid != adminUid) {
+                "You cannot revoke your own active admin role."
+            }
+            db.collection("admins").document(targetUid).delete().await()
+            writeAdminAuditLog(
+                targetUid = targetUid,
+                targetName = targetName,
+                action = "REVOKE_ADMIN_ROLE",
+                details = "Revoked admin privileges"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminDeleteDirectoryUser(targetUser: DirectoryUser): Result<Unit> {
+        val path = "directory/${targetUser.uid}"
+        return try {
+            val adminUid = requireUserId()
+            require(targetUser.uid.isNotBlank() && targetUser.uid != adminUid) {
+                "You cannot delete your own directory profile from the Admin Panel."
+            }
+            db.collection("directory").document(targetUser.uid).delete().await()
+            writeAdminAuditLog(
+                targetUid = targetUser.uid,
+                targetName = targetUser.displayName,
+                action = "REMOVE_DIRECTORY_USER",
+                details = "Removed directory profile for ${targetUser.handle}"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun writeAdminAuditLog(
+        targetUid: String,
+        targetName: String,
+        action: String,
+        details: String
+    ) {
+        val currentUser = auth.currentUser ?: return
+        val logId = "audit_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        val payload = mapOf(
+            "adminUid" to currentUser.uid,
+            "adminEmail" to (currentUser.email ?: currentUser.uid).take(200),
+            "targetUid" to targetUid.take(128),
+            "targetName" to targetName.trim().ifBlank { targetUid }.take(60),
+            "action" to action.take(64),
+            "details" to details.trim().take(240),
+            "createdAt" to FieldValue.serverTimestamp()
+        )
+        runCatching {
+            db.collection("admin_audit_logs").document(logId).set(payload).await()
+        }
+    }
+
+    // --- 7. REAL-TIME FIRESTORE TEXT MESSAGE BOARD ---
+
+    fun observeFeedMessages(limit: Long = 200L): Flow<List<FeedMessage>> = flow {
+        requireUserId()
+        val path = "feed_messages"
+        emitAll(
+            db.collection("feed_messages")
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .limitToLast(limit)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        FeedMessage::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    logAndRethrowFlowError(error, OperationType.LIST, path)
+                }
+        )
+    }
+
+    suspend fun sendFeedMessage(
+        senderName: String,
+        senderPhotoUrl: String?,
+        text: String
+    ): Result<Unit> {
+        val path = "feed_messages"
+        return try {
+            val uid = requireUserId()
+            val cleanText = text.trim()
+            require(cleanText.isNotEmpty() && cleanText.length <= 1000) {
+                "Message must be between 1 and 1000 characters."
+            }
+            val cleanName = senderName.trim().ifBlank { "ToKer User" }.take(60)
+            val cleanPhoto = senderPhotoUrl?.trim()?.takeIf { it.isNotBlank() }?.take(500)
+            val msgId = "fmsg_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+
+            val payload = mutableMapOf<String, Any>(
+                "senderId" to uid,
+                "senderName" to cleanName,
+                "text" to cleanText,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (cleanPhoto != null) {
+                payload["senderPhotoUrl"] = cleanPhoto
+            }
+
+            db.collection("feed_messages").document(msgId).set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteFeedMessage(messageId: String): Result<Unit> {
+        val path = "feed_messages/$messageId"
+        return try {
+            requireUserId()
+            require(messageId.isNotBlank())
+            db.collection("feed_messages").document(messageId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun refreshFeedMessagesFromServer(limit: Long = 200L): Result<List<FeedMessage>> {
+        val path = "feed_messages"
+        return try {
+            requireUserId()
+            val query = db.collection("feed_messages")
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .limitToLast(limit)
+            val snap = getQuerySnapshotWithServerOption(query, fromServer = true)
+            Result.success(
+                snap.toObjects(
+                    FeedMessage::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun refreshDirectoryUsersFromServer(): Result<List<DirectoryUser>> {
+        val path = "directory"
+        return try {
+            requireUserId()
+            val query = db.collection("directory").whereEqualTo("discoverable", true)
+            val snap = getQuerySnapshotWithServerOption(query, fromServer = true)
+            Result.success(
+                snap.toObjects(
+                    DirectoryUser::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ).sortedByDescending { it.lastSeenAt ?: Timestamp(0, 0) }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun refreshConversationsFromServer(userId: String): Result<List<Conversation>> {
+        val path = "conversations"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val query = db.collection("conversations").whereArrayContains("participantIds", userId)
+            val snap = getQuerySnapshotWithServerOption(query, fromServer = true)
+            Result.success(
+                snap.toObjects(
+                    Conversation::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ).sortedByDescending { it.lastMessageAt ?: it.updatedAt ?: Timestamp(0, 0) }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun refreshGroupsFromServer(userId: String): Result<List<GroupChat>> {
+        val path = "groups"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val query = db.collection("groups").whereArrayContains("memberIds", userId)
+            val snap = getQuerySnapshotWithServerOption(query, fromServer = true)
+            Result.success(
+                snap.toObjects(
+                    GroupChat::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ).sortedByDescending { it.lastMessageAt ?: it.updatedAt ?: Timestamp(0, 0) }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchConversationMessageStats(
+        conversationIds: List<String>,
+        currentUserId: String,
+        fromServer: Boolean = false
+    ): Map<String, MessageCountSummary> {
+        val cleanIds = conversationIds.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(40)
+        if (cleanIds.isEmpty() || auth.currentUser == null) return emptyMap()
+        val now = System.currentTimeMillis()
+        return coroutineScope {
+            cleanIds.map { convId ->
+                async {
+                    runCatching {
+                        val query = db.collection("conversations").document(convId)
+                            .collection("messages")
+                            .whereArrayContains("participantIds", currentUserId)
+                        val snap = getQuerySnapshotWithServerOption(query, fromServer)
+                        convId to summarizeSnapshotCounts(snap, currentUserId, now)
+                    }.getOrNull()
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
+    }
+
+    suspend fun fetchGroupMessageStats(
+        groupIds: List<String>,
+        currentUserId: String,
+        fromServer: Boolean = false
+    ): Map<String, MessageCountSummary> {
+        val cleanIds = groupIds.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(40)
+        if (cleanIds.isEmpty() || auth.currentUser == null) return emptyMap()
+        val now = System.currentTimeMillis()
+        return coroutineScope {
+            cleanIds.map { groupId ->
+                async {
+                    runCatching {
+                        val query = db.collection("groups").document(groupId)
+                            .collection("messages")
+                            .whereArrayContains("participantIds", currentUserId)
+                        val snap = getQuerySnapshotWithServerOption(query, fromServer)
+                        groupId to summarizeSnapshotCounts(snap, currentUserId, now)
+                    }.getOrNull()
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
+    }
+
+    private fun summarizeSnapshotCounts(
+        snap: QuerySnapshot,
+        currentUserId: String,
+        nowMillis: Long
+    ): MessageCountSummary {
+        var total = 0
+        var unread = 0
+        for (doc in snap.documents) {
+            val expiresAt = doc.getLong("expiresAtMillis")
+            if (expiresAt != null && expiresAt > 0L && expiresAt <= nowMillis) continue
+            total++
+            val senderId = doc.getString("senderId") ?: ""
+            val readBy = doc.get("readBy") as? List<*>
+            val alreadyRead = readBy?.any { it == currentUserId } == true
+            if (senderId.isNotBlank() && senderId != currentUserId && !alreadyRead) {
+                unread++
+            }
+        }
+        return MessageCountSummary(totalCount = total, unreadCount = unread)
+    }
+
+    private suspend fun getQuerySnapshotWithServerOption(
+        query: Query,
+        fromServer: Boolean
+    ): QuerySnapshot {
+        if (!fromServer) return query.get().await()
+        return try {
+            query.get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            query.get(Source.DEFAULT).await()
+        }
+    }
+
+    private suspend fun deleteDocumentsInBatches(refs: List<DocumentReference>) {
+        if (refs.isEmpty()) return
+        for (chunk in refs.chunked(BATCH_CHUNK_SIZE)) {
+            val batch = db.batch()
+            for (ref in chunk) {
+                batch.delete(ref)
+            }
+            runCatching { batch.commit().await() }
         }
     }
 
@@ -2150,5 +3002,10 @@ class ChatRepository(
             handleFirestoreError(exceptionToLog, operationType, path)
         }
         throw error
+    }
+
+    companion object {
+        const val BOOTSTRAP_ADMIN_EMAIL = "xgfhjjihgkjg@gmail.com"
+        private const val BATCH_CHUNK_SIZE = 450
     }
 }

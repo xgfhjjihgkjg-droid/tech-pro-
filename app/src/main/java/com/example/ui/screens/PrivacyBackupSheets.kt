@@ -1,9 +1,13 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -18,33 +22,41 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.ScheduleSend
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarOutline
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,17 +80,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.BuildConfig
+import com.example.R
 import com.example.data.BiometricAuthHelper
+import com.example.data.ContactSyncHelper
 import com.example.data.ConversationListItemUi
+import com.example.data.DevicePhoneContact
 import com.example.data.DirectoryUser
 import com.example.data.GroupListItemUi
 import com.example.data.LocalAppStrings
@@ -87,29 +107,74 @@ import com.example.data.PrivateAccount
 import com.example.data.ScheduledMessageItem
 import com.example.data.ScheduledMessageStatus
 import com.example.data.SecuritySettings
+import com.example.data.SyncedContactsResult
+import com.example.data.findActivity
+import com.example.data.sendPhoneOtp
+import com.example.data.verifyPhoneOtpCode
 import com.example.ui.components.UserAvatarWithPresence
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddContactSheet(
     myUid: String,
     myHandle: String,
+    myPhoneNumber: String?,
     savedContactIds: List<String>,
     directoryUsers: List<DirectoryUser>,
+    onBindPhoneNumber: (String) -> Unit,
+    onSyncDeviceContacts: (List<DevicePhoneContact>, (SyncedContactsResult) -> Unit) -> Unit,
     onSearchAndAdd: (String) -> Unit,
     onToggleSaved: (String) -> Unit,
     onStartChat: (DirectoryUser) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val strings = LocalAppStrings.current
     var query by remember { mutableStateOf("") }
-    val savedUsers = remember(directoryUsers, savedContactIds) {
-        directoryUsers.filter { it.uid != myUid && it.uid in savedContactIds }
+    var myPhoneDraft by remember(myPhoneNumber) { mutableStateOf(myPhoneNumber.orEmpty()) }
+    var otpVerificationId by remember { mutableStateOf<String?>(null) }
+    var otpInput by remember { mutableStateOf("") }
+    var phoneActionLoading by remember { mutableStateOf(false) }
+    var phoneStatusMessage by remember { mutableStateOf<String?>(null) }
+    var phoneErrorMessage by remember { mutableStateOf<String?>(null) }
+
+    var isSyncingContacts by remember { mutableStateOf(false) }
+    var syncPermissionDenied by remember { mutableStateOf(false) }
+    var syncedResult by remember { mutableStateOf<SyncedContactsResult?>(null) }
+
+    val savedContactSet = remember(savedContactIds) { savedContactIds.toHashSet() }
+    val savedUsers = remember(directoryUsers, savedContactSet, myUid) {
+        directoryUsers.filter { it.uid != myUid && it.uid in savedContactSet }
+    }
+
+    fun runDeviceContactSync() {
+        isSyncingContacts = true
+        syncPermissionDenied = false
+        scope.launch {
+            val deviceContacts = runCatching {
+                ContactSyncHelper.readDevicePhoneContacts(context)
+            }.getOrDefault(emptyList())
+            onSyncDeviceContacts(deviceContacts) { result ->
+                syncedResult = result
+                isSyncingContacts = false
+            }
+        }
+    }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runDeviceContactSync()
+        } else {
+            syncPermissionDenied = true
+        }
     }
 
     ModalBottomSheet(
@@ -163,11 +228,358 @@ fun AddContactSheet(
                 }
             }
 
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Phone, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = stringResource(R.string.my_phone_number_label),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = myPhoneDraft,
+                        onValueChange = { if (it.length <= 24) myPhoneDraft = it },
+                        placeholder = { Text(stringResource(R.string.phone_number_hint)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("my_phone_bind_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                phoneErrorMessage = null
+                                phoneStatusMessage = null
+                                onBindPhoneNumber(myPhoneDraft)
+                            },
+                            enabled = myPhoneDraft.isNotBlank() && !phoneActionLoading,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("my_phone_bind_save_button")
+                        ) {
+                            Text("Save Number")
+                        }
+
+                        Button(
+                            onClick = {
+                                val activity = context.findActivity()
+                                if (activity == null) {
+                                    phoneErrorMessage = "Host activity unavailable for SMS OTP."
+                                    return@Button
+                                }
+                                phoneErrorMessage = null
+                                phoneStatusMessage = null
+                                phoneActionLoading = true
+                                sendPhoneOtp(
+                                    activity = activity,
+                                    rawPhoneNumber = myPhoneDraft,
+                                    resendToken = null,
+                                    linkToCurrentUser = true,
+                                    onCodeSent = { verId, _ ->
+                                        phoneActionLoading = false
+                                        otpVerificationId = verId
+                                        phoneStatusMessage = "SMS OTP sent to $myPhoneDraft"
+                                    },
+                                    onAutoVerified = {
+                                        phoneActionLoading = false
+                                        otpVerificationId = null
+                                        onBindPhoneNumber(myPhoneDraft)
+                                        phoneStatusMessage = "Phone number verified & linked"
+                                    },
+                                    onError = { msg ->
+                                        phoneActionLoading = false
+                                        phoneErrorMessage = msg
+                                    },
+                                    scope = scope
+                                )
+                            },
+                            enabled = myPhoneDraft.isNotBlank() && !phoneActionLoading,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("my_phone_verify_otp_button")
+                        ) {
+                            if (phoneActionLoading && otpVerificationId == null) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Default.Sms, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Verify SMS")
+                            }
+                        }
+                    }
+
+                    if (otpVerificationId != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = otpInput,
+                                onValueChange = { next ->
+                                    val digits = next.filter { it.isDigit() }
+                                    if (digits.length <= 8) otpInput = digits
+                                },
+                                label = { Text(stringResource(R.string.otp_code_hint)) },
+                                leadingIcon = { Icon(Icons.Default.Pin, contentDescription = null) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("my_phone_otp_code_input")
+                            )
+                            Button(
+                                onClick = {
+                                    val verId = otpVerificationId ?: return@Button
+                                    phoneErrorMessage = null
+                                    phoneActionLoading = true
+                                    verifyPhoneOtpCode(
+                                        verificationId = verId,
+                                        smsCode = otpInput,
+                                        linkToCurrentUser = true,
+                                        onSuccess = {
+                                            phoneActionLoading = false
+                                            otpVerificationId = null
+                                            otpInput = ""
+                                            onBindPhoneNumber(myPhoneDraft)
+                                            phoneStatusMessage = "Phone verified & synced"
+                                        },
+                                        onError = { msg ->
+                                            phoneActionLoading = false
+                                            phoneErrorMessage = msg
+                                        },
+                                        scope = scope
+                                    )
+                                },
+                                enabled = !phoneActionLoading && otpInput.length >= 4,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("my_phone_otp_confirm_button")
+                            ) {
+                                Text("Confirm")
+                            }
+                        }
+                    }
+
+                    if (!phoneStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = phoneStatusMessage!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (!phoneErrorMessage.isNullOrBlank()) {
+                        val hintSuffix = if (phoneErrorMessage!!.contains("disabled", ignoreCase = true) ||
+                            phoneErrorMessage!!.contains("Integrity", ignoreCase = true)
+                        ) {
+                            " Tap \"Save Number\" above to bind your number for Contact Sync right away."
+                        } else {
+                            ""
+                        }
+                        Text(
+                            text = "${phoneErrorMessage!!}$hintSuffix",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Contacts, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = stringResource(R.string.sync_contacts_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.sync_contacts_permission_rationale),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            val hasPermission = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.READ_CONTACTS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasPermission) {
+                                runDeviceContactSync()
+                            } else {
+                                contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                            }
+                        },
+                        enabled = !isSyncingContacts,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("sync_device_contacts_button")
+                    ) {
+                        if (isSyncingContacts) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Syncing contacts…")
+                        } else {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.sync_contacts_cta))
+                        }
+                    }
+
+                    if (syncPermissionDenied) {
+                        Text(
+                            text = "Contacts permission was denied. Enable Contacts permission in Android Settings to sync your phone book.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    syncedResult?.let { result ->
+                        Text(
+                            text = "Scanned ${result.totalContactsScanned} device numbers • ${result.matchedUsers.size} found on ToKer",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        result.matchedUsers.forEach { (deviceContact, peer) ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    UserAvatarWithPresence(
+                                        name = peer.displayName,
+                                        photoUrl = peer.photoUrl,
+                                        avatarBase64 = peer.avatarBase64,
+                                        presence = peer.presenceEnum,
+                                        size = 36.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(deviceContact.displayName, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            text = "${peer.displayName} • ${deviceContact.normalizedNumber}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            onDismiss()
+                                            onStartChat(peer)
+                                        },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("synced_contact_chat_${peer.uid}")
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Chat")
+                                    }
+                                }
+                            }
+                        }
+
+                        if (result.unmatchedContacts.isNotEmpty()) {
+                            Text(
+                                text = "Invite to ToKer (${result.unmatchedContacts.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            result.unmatchedContacts.take(15).forEach { deviceContact ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(deviceContact.displayName, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            text = deviceContact.rawPhoneNumber,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val shareText = "Join me on ToKer for end-to-end encrypted chats & calls! Add my handle ${myHandle.ifBlank { myUid }}."
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_TEXT, shareText)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Invite ${deviceContact.displayName}"))
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Invite")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = query,
                 onValueChange = { if (it.length <= 64) query = it },
-                label = { Text(strings.handleLabel) },
-                placeholder = { Text("@alex") },
+                label = { Text("${strings.handleLabel} / Phone / UID") },
+                placeholder = { Text("@alex or +15550109999") },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
@@ -652,11 +1064,14 @@ fun PrivacyAndSecuritySheet(
     onToggleNotifications: (Boolean) -> Unit,
     onOpenOsNotificationSettings: () -> Unit,
     onUnblockUser: (String) -> Unit,
+    isDeletingAccount: Boolean = false,
+    onDeleteAccount: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val strings = LocalAppStrings.current
     val biometricSupported = remember(context) { BiometricAuthHelper.canAuthenticate(context) }
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
 
     var discoverable by remember(myProfile) { mutableStateOf(myProfile?.discoverable ?: true) }
     var readReceipts by remember(privateAccount) { mutableStateOf(privateAccount?.readReceiptsEnabled ?: true) }
@@ -862,8 +1277,105 @@ fun PrivacyAndSecuritySheet(
                     }
                 }
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = stringResource(R.string.about_privacy_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        text = "${stringResource(R.string.app_name)} v${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = stringResource(R.string.about_encryption_summary),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = { showDeleteAccountDialog = true },
+                enabled = !isDeletingAccount,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("delete_account_button")
+            ) {
+                if (isDeletingAccount) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                } else {
+                    Icon(
+                        Icons.Default.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(
+                    text = stringResource(R.string.delete_account_label),
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    if (showDeleteAccountDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAccountDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(stringResource(R.string.delete_account_confirm_title)) },
+            text = { Text(stringResource(R.string.delete_account_confirm_body)) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteAccountDialog = false
+                        onDeleteAccount()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_account_button")
+                ) {
+                    Text(strings.deleteLabel)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAccountDialog = false }) {
+                    Text(strings.cancelLabel)
+                }
+            }
+        )
     }
 }
 

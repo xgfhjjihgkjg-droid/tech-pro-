@@ -3,10 +3,15 @@ package com.example
 import android.app.NotificationManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.AccountStatus
+import com.example.data.AdminAuditLog
+import com.example.data.AdminRole
+import com.example.data.AdminUserFilter
 import com.example.data.AppFontStyle
 import com.example.data.AppLanguage
 import com.example.data.AppThemeMode
 import com.example.data.BackupManager
+import com.example.data.BoundedLruCache
 import com.example.data.CallLinkHelper
 import com.example.data.CallStatus
 import com.example.data.CallType
@@ -14,6 +19,7 @@ import com.example.data.Conversation
 import com.example.data.ConversationListItemUi
 import com.example.data.DirectoryUser
 import com.example.data.EncryptedMessage
+import com.example.data.UserDirectoryDsa
 import com.example.data.GroupChat
 import com.example.data.GroupListItemUi
 import com.example.data.GroupMessage
@@ -322,5 +328,99 @@ class ToKerFeatureTests {
         assertEquals("5m", formatDisappearingLabel(300L))
         assertEquals("1h", formatDisappearingLabel(3600L))
         assertEquals("7d", formatDisappearingLabel(604800L))
+    }
+
+    @Test
+    fun `bounded lru cache evicts least recently used entry in O(1)`() {
+        val cache = BoundedLruCache<String, Int>(maxEntries = 3)
+        cache.put("a", 1)
+        cache.put("b", 2)
+        cache.put("c", 3)
+        // Touch "a" so "b" becomes least recently used
+        assertEquals(1, cache.get("a"))
+        cache.put("d", 4)
+
+        assertEquals(3, cache.size())
+        assertNull(cache.get("b"))
+        assertEquals(1, cache.get("a"))
+        assertEquals(3, cache.get("c"))
+        assertEquals(4, cache.get("d"))
+    }
+
+    @Test
+    fun `user directory dsa computes single pass metrics, ranked search, and lower bound`() {
+        val users = listOf(
+            DirectoryUser(
+                uid = "u1",
+                displayName = "Super Admin",
+                handle = "@super_admin",
+                presence = PresenceStatus.ONLINE.name,
+                discoverable = true,
+                accountStatus = AccountStatus.ACTIVE.name,
+                verifiedBadge = true,
+                signInCount = 5L
+            ),
+            DirectoryUser(
+                uid = "u2",
+                displayName = "Bob Marley",
+                handle = "@bob_m",
+                presence = PresenceStatus.OFFLINE.name,
+                discoverable = false,
+                accountStatus = AccountStatus.SUSPENDED.name,
+                verifiedBadge = false,
+                adminNote = "Flagged spam"
+            ),
+            DirectoryUser(
+                uid = "u3",
+                displayName = "Riya Sen",
+                handle = "@riya_adm",
+                presence = PresenceStatus.ONLINE.name,
+                discoverable = true,
+                accountStatus = AccountStatus.ACTIVE.name,
+                verifiedBadge = true
+            ),
+            DirectoryUser(
+                uid = "u4",
+                displayName = "Admirable Dev",
+                handle = "@dev_adm",
+                presence = PresenceStatus.AWAY.name,
+                discoverable = true,
+                accountStatus = AccountStatus.ACTIVE.name,
+                verifiedBadge = false
+            )
+        )
+        val adminSet = setOf("u1")
+        val metrics = UserDirectoryDsa.computeMetricsSinglePass(users, adminSet)
+        assertEquals(4, metrics.totalUsers)
+        assertEquals(2, metrics.onlineUsers)
+        assertEquals(1, metrics.suspendedUsers)
+        assertEquals(2, metrics.verifiedUsers)
+        assertEquals(1, metrics.hiddenUsers)
+        assertEquals(1, metrics.adminUsers)
+
+        val suspendedOnly = UserDirectoryDsa.filterAndRankUsers(users, "", AdminUserFilter.SUSPENDED, adminSet)
+        assertEquals(listOf("u2"), suspendedOnly.map { it.uid })
+
+        // Prefix hit ("Admirable Dev") ranks ahead of substring hit ("Super Admin" / "@riya_adm")
+        val ranked = UserDirectoryDsa.filterAndRankUsers(users, "adm", AdminUserFilter.ALL, adminSet)
+        assertEquals("u4", ranked.first().uid)
+        assertEquals(setOf("u1", "u3", "u4"), ranked.map { it.uid }.toSet())
+
+        val timestamps = listOf(100L, 250L, 500L, 900L, 1200L)
+        assertEquals(2, UserDirectoryDsa.lowerBoundByTimestamp(timestamps, 400L) { it })
+        assertEquals(2, UserDirectoryDsa.lowerBoundByTimestamp(timestamps, 500L) { it })
+        assertEquals(5, UserDirectoryDsa.lowerBoundByTimestamp(timestamps, 1500L) { it })
+    }
+
+    @Test
+    fun `admin role and audit log models preserve defaults and account status parsing`() {
+        assertEquals(AccountStatus.ACTIVE, AccountStatus.fromRaw(null))
+        assertEquals(AccountStatus.ACTIVE, AccountStatus.fromRaw("UNKNOWN"))
+        assertEquals(AccountStatus.SUSPENDED, AccountStatus.fromRaw("SUSPENDED"))
+
+        val role = AdminRole(uid = "admin_1", email = "xgfhjjihgkjg@gmail.com", role = "SUPER_ADMIN")
+        assertEquals("SUPER_ADMIN", role.role)
+        val log = AdminAuditLog(id = "log_1", action = "SUSPEND_USER", targetUid = "u2")
+        assertEquals("SUSPEND_USER", log.action)
     }
 }

@@ -1333,6 +1333,281 @@ test("Admin-only group permission blocks regular members, allows admins, and val
   );
 });
 
+// --- 14. ADMIN PANEL RBAC, MODERATION & AUDIT LOGS ---
+
+test("Admin RBAC: bootstrap admin & delegated admin can moderate users and write immutable audit logs; non-admins blocked", async () => {
+  const SUPER_ADMIN_UID = "super_admin_001";
+  const adminDb = testEnv.authenticatedContext(SUPER_ADMIN_UID, {
+    email: "xgfhjjihgkjg@gmail.com",
+    email_verified: true,
+  }).firestore();
+  const spoofedAdminDb = testEnv.authenticatedContext("spoof_001", {
+    email: "xgfhjjihgkjg@gmail.com",
+    email_verified: false,
+  }).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  // Alice creates a normal directory profile (cannot self-grant verifiedBadge or SUSPENDED status)
+  await assertFails(
+    aliceDb.collection("directory").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      handle: "@alice",
+      publicKey: SAMPLE_PUB_KEY_A,
+      keyFingerprint: "A1B2 C3D4 E5F6 0718",
+      presence: "ONLINE",
+      statusMessage: "Hi",
+      statusMood: "Available",
+      discoverable: true,
+      accountStatus: "ACTIVE",
+      verifiedBadge: true,
+      adminNote: "",
+      signInCount: 1,
+      lastLoginAt: now,
+      statusUpdatedAt: now,
+      lastSeenAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("directory").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      handle: "@alice",
+      publicKey: SAMPLE_PUB_KEY_A,
+      keyFingerprint: "A1B2 C3D4 E5F6 0718",
+      presence: "ONLINE",
+      statusMessage: "Hi",
+      statusMood: "Available",
+      discoverable: true,
+      accountStatus: "ACTIVE",
+      verifiedBadge: false,
+      adminNote: "",
+      signInCount: 1,
+      lastLoginAt: now,
+      statusUpdatedAt: now,
+      lastSeenAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Unverified email claim cannot spoof bootstrap admin privileges
+  await assertFails(spoofedAdminDb.collection("directory").get());
+  await assertFails(spoofedAdminDb.collection("admin_audit_logs").get());
+
+  // Regular user cannot list all users (including hidden), list admins, or read/write audit logs
+  await assertFails(bobDb.collection("directory").get());
+  await assertFails(bobDb.collection("admins").get());
+  await assertFails(bobDb.collection("admin_audit_logs").get());
+  await assertFails(
+    bobDb.collection("directory").doc(ALICE_UID).update({
+      verifiedBadge: true,
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Bootstrap admin can list full directory, suspend Alice, hide Alice, verify Alice, and write audit log
+  await assertSucceeds(adminDb.collection("directory").get());
+  await assertSucceeds(
+    adminDb.collection("directory").doc(ALICE_UID).update({
+      accountStatus: "SUSPENDED",
+      presence: "OFFLINE",
+      verifiedBadge: true,
+      discoverable: false,
+      adminNote: "Policy violation",
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // Suspended Alice cannot update her own directory profile anymore
+  await assertFails(
+    aliceDb.collection("directory").doc(ALICE_UID).update({
+      presence: "ONLINE",
+      lastSeenAt: pastDate(300),
+      updatedAt: pastDate(300),
+    })
+  );
+
+  // Audit log create succeeds for admin and is strictly immutable
+  await assertSucceeds(
+    adminDb.collection("admin_audit_logs").doc("audit_1").set({
+      adminUid: SUPER_ADMIN_UID,
+      adminEmail: "xgfhjjihgkjg@gmail.com",
+      targetUid: ALICE_UID,
+      targetName: "Alice",
+      action: "SUSPEND_USER",
+      details: "Policy violation",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    adminDb.collection("admin_audit_logs").doc("audit_1").update({
+      details: "Tampered",
+    })
+  );
+  await assertFails(adminDb.collection("admin_audit_logs").doc("audit_1").delete());
+
+  // Bootstrap admin grants MODERATOR role to Bob; Bob can now list audit logs & reactivate Alice
+  await assertSucceeds(
+    adminDb.collection("admins").doc(BOB_UID).set({
+      uid: BOB_UID,
+      email: "@bob",
+      displayName: "Bob",
+      role: "MODERATOR",
+      grantedBy: SUPER_ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(bobDb.collection("admin_audit_logs").get());
+  await assertSucceeds(
+    bobDb.collection("directory").doc(ALICE_UID).update({
+      accountStatus: "ACTIVE",
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Bootstrap admin can revoke Bob's role, and afterward Bob loses admin access
+  await assertSucceeds(adminDb.collection("admins").doc(BOB_UID).delete());
+  await assertFails(bobDb.collection("admin_audit_logs").get());
+});
+
+// --- 15. FEED MESSAGES (MESSAGE LIST SCREEN) ---
+
+test("Feed Messages: signed-in users can read/list and send own text messages; spoofing & unauthorized deletes fail", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const adminDb = testEnv.authenticatedContext("super_admin_001", {
+    email: "xgfhjjihgkjg@gmail.com",
+    email_verified: true,
+  }).firestore();
+  const now = pastDate();
+
+  // Unauthenticated reads and writes denied
+  await assertFails(unauthDb.collection("feed_messages").get());
+  await assertFails(
+    unauthDb.collection("feed_messages").doc("fmsg_unauth").set({
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      text: "Hello",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Alice creates a message
+  await assertSucceeds(
+    aliceDb.collection("feed_messages").doc("fmsg_1").set({
+      senderId: ALICE_UID,
+      senderName: "Alice Vance",
+      text: "Hello everyone from ToKer!",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob can read/list messages, cannot spoof Alice's senderId, cannot send empty text, cannot delete Alice's message
+  await assertSucceeds(bobDb.collection("feed_messages").orderBy("createdAt", "asc").get());
+  await assertFails(
+    bobDb.collection("feed_messages").doc("fmsg_spoof").set({
+      senderId: ALICE_UID,
+      senderName: "Alice Vance",
+      text: "Spoofed message",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    bobDb.collection("feed_messages").doc("fmsg_empty").set({
+      senderId: BOB_UID,
+      senderName: "Bob",
+      text: "",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(bobDb.collection("feed_messages").doc("fmsg_1").delete());
+
+  // Alice can delete her own message; Admin can delete any message
+  await assertSucceeds(aliceDb.collection("feed_messages").doc("fmsg_1").delete());
+  await assertSucceeds(
+    bobDb.collection("feed_messages").doc("fmsg_2").set({
+      senderId: BOB_UID,
+      senderName: "Bob",
+      text: "Second message",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(adminDb.collection("feed_messages").doc("fmsg_2").delete());
+});
+
+// --- 16. PHONE HASH DISCOVERY & CONTACT NUMBER SYNC ---
+
+test("Phone Hash & Contact Sync: owners can bind phoneHash/phoneNumber and sync matched savedContactIds; cross-user writes denied", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  const alicePhoneHash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  await assertSucceeds(
+    aliceDb.collection("directory").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      handle: "@alice",
+      publicKey: SAMPLE_PUB_KEY_A,
+      keyFingerprint: "A1B2 C3D4 E5F6 0718",
+      presence: "ONLINE",
+      statusMessage: "Hi",
+      statusMood: "Available",
+      discoverable: true,
+      phoneHash: alicePhoneHash,
+      statusUpdatedAt: now,
+      lastSeenAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("private").doc("account").set({
+      userId: ALICE_UID,
+      email: "alice@example.com",
+      phoneNumber: "+15550109999",
+      verifiedPeerIds: [],
+      savedContactIds: [],
+      blockedUserIds: [],
+      readReceiptsEnabled: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("private").doc("account").update({
+      phoneNumber: "+15550108888",
+      savedContactIds: [BOB_UID],
+      updatedAt: pastDate(400),
+    })
+  );
+
+  await assertFails(
+    bobDb.collection("directory").doc(ALICE_UID).update({
+      phoneHash: "deadbeef",
+      updatedAt: pastDate(300),
+    })
+  );
+});
+
+
+
+
 
 
 

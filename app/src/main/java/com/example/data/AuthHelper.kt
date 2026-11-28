@@ -2,6 +2,7 @@ package com.example.data
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -15,7 +16,10 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.PhoneAuthCredential
@@ -23,6 +27,7 @@ import com.google.firebase.auth.PhoneAuthOptions
 import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.auth.auth
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
@@ -31,9 +36,14 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.util.concurrent.TimeUnit
 
 private const val TAG = "Auth"
+
+tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -87,7 +97,8 @@ fun attemptAutoSignIn(
 fun onGoogleSignInClicked(
     context: Context,
     credentialManager: CredentialManager,
-    onAuthSuccess: () -> Unit,
+    preferredDisplayName: String = "",
+    onAuthSuccess: (isNewUser: Boolean) -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
     onAuthCancelled: () -> Unit = {}
@@ -107,8 +118,19 @@ fun onGoogleSignInClicked(
             val cred = credentialManager.getCredential(context as Activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+                val result = Firebase.auth
+                    .signInWithCredential(GoogleAuthProvider.getCredential(token, null))
+                    .await()
+                val isNewUser = result.additionalUserInfo?.isNewUser == true
+                val cleanPreferred = preferredDisplayName.trim().take(60)
+                val firebaseUser = result.user
+                if (isNewUser && cleanPreferred.isNotEmpty() && firebaseUser != null) {
+                    val profileUpdate = UserProfileChangeRequest.Builder()
+                        .setDisplayName(cleanPreferred)
+                        .build()
+                    runCatching { firebaseUser.updateProfile(profileUpdate).await() }
+                }
+                onAuthSuccess(isNewUser)
             } else {
                 onAuthError("Unexpected credential type returned by Google Sign-In")
             }
@@ -122,29 +144,66 @@ fun onGoogleSignInClicked(
     }
 }
 
-fun startPhoneNumberVerification(
+fun sendPhoneOtp(
     activity: Activity,
-    phoneNumberE164: String,
+    rawPhoneNumber: String,
     resendToken: PhoneAuthProvider.ForceResendingToken? = null,
+    preferredDisplayName: String = "",
+    linkToCurrentUser: Boolean = false,
     onCodeSent: (verificationId: String, token: PhoneAuthProvider.ForceResendingToken) -> Unit,
-    onAutoVerified: (PhoneAuthCredential) -> Unit,
-    onError: (String) -> Unit
+    onAutoVerified: (isNewUser: Boolean) -> Unit,
+    onError: (String) -> Unit,
+    scope: CoroutineScope
 ) {
+    val normalized = ContactSyncHelper.normalizeE164OrDigits(rawPhoneNumber)
+    if (!ContactSyncHelper.isValidE164PhoneNumber(normalized)) {
+        onError("Enter a valid phone number in international E.164 format (e.g. +15550109999).")
+        return
+    }
     val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
         override fun onVerificationCompleted(credential: PhoneAuthCredential) {
-            onAutoVerified(credential)
+            completePhoneAuthWithCredential(
+                credential = credential,
+                preferredDisplayName = preferredDisplayName,
+                linkToCurrentUser = linkToCurrentUser,
+                onSuccess = onAutoVerified,
+                onError = onError,
+                scope = scope
+            )
         }
 
         override fun onVerificationFailed(e: FirebaseException) {
-            Log.w(TAG, "Phone verification failed: ${e.message}", e)
-            val msg = if (e.message?.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) == true ||
-                e.message?.contains("not enabled", ignoreCase = true) == true
-            ) {
-                "Phone Sign-In is not enabled yet in Firebase Console. Enable Authentication > Sign-in method > Phone, or use Google Sign-In."
+            val errorCode = (e as? FirebaseAuthException)?.errorCode.orEmpty()
+            val rawMessage = e.message.orEmpty()
+            val isProviderDisabled = errorCode == "ERROR_OPERATION_NOT_ALLOWED" ||
+                rawMessage.contains("17006") ||
+                rawMessage.contains("operation is not allowed", ignoreCase = true) ||
+                rawMessage.contains("sign-in provider is disabled", ignoreCase = true)
+
+            if (isProviderDisabled) {
+                Log.w(TAG, "Phone OTP provider disabled in Firebase Console ($errorCode)")
             } else {
-                e.localizedMessage ?: "Phone verification failed"
+                Log.w(TAG, "Phone OTP verification failed ($errorCode): $rawMessage")
             }
-            onError(msg)
+
+            val message = when {
+                isProviderDisabled ->
+                    "SMS sign-in is temporarily unavailable right now. Please continue with Google Sign-In below."
+                e is FirebaseAuthInvalidCredentialsException ->
+                    "Invalid phone number format. Include your country code (e.g. +15550109999)."
+                e is FirebaseTooManyRequestsException ->
+                    "Too many SMS OTP requests from this device. Please wait a moment and try again."
+                rawMessage.contains("Integrity", ignoreCase = true) ||
+                    rawMessage.contains("reCAPTCHA", ignoreCase = true) ||
+                    errorCode == "ERROR_MISSING_CLIENT_IDENTIFIER" ||
+                    errorCode == "ERROR_APP_NOT_AUTHORIZED" ->
+                    "SMS verification could not be completed on this device. Please try again or continue with Google Sign-In."
+                e is FirebaseAuthException ->
+                    e.localizedMessage ?: "Phone verification error ($errorCode)."
+                else ->
+                    e.localizedMessage ?: "Unable to send SMS verification code."
+            }
+            onError(message)
         }
 
         override fun onCodeSent(
@@ -155,41 +214,78 @@ fun startPhoneNumberVerification(
         }
     }
 
-    val builder = PhoneAuthOptions.newBuilder(Firebase.auth)
-        .setPhoneNumber(phoneNumberE164.trim())
+    val optionsBuilder = PhoneAuthOptions.newBuilder(Firebase.auth)
+        .setPhoneNumber(normalized)
         .setTimeout(60L, TimeUnit.SECONDS)
         .setActivity(activity)
         .setCallbacks(callbacks)
-
     if (resendToken != null) {
-        builder.setForceResendingToken(resendToken)
+        optionsBuilder.setForceResendingToken(resendToken)
     }
-
-    PhoneAuthProvider.verifyPhoneNumber(builder.build())
+    PhoneAuthProvider.verifyPhoneNumber(optionsBuilder.build())
 }
 
-fun signInWithPhoneCredential(
+fun verifyPhoneOtpCode(
+    verificationId: String,
+    smsCode: String,
+    preferredDisplayName: String = "",
+    linkToCurrentUser: Boolean = false,
+    onSuccess: (isNewUser: Boolean) -> Unit,
+    onError: (String) -> Unit,
+    scope: CoroutineScope
+) {
+    val cleanCode = smsCode.filter { it.isDigit() }
+    if (cleanCode.length !in 4..8) {
+        onError("Enter the 6-digit SMS verification code.")
+        return
+    }
+    val credential = PhoneAuthProvider.getCredential(verificationId, cleanCode)
+    completePhoneAuthWithCredential(
+        credential = credential,
+        preferredDisplayName = preferredDisplayName,
+        linkToCurrentUser = linkToCurrentUser,
+        onSuccess = onSuccess,
+        onError = onError,
+        scope = scope
+    )
+}
+
+private fun completePhoneAuthWithCredential(
     credential: PhoneAuthCredential,
     preferredDisplayName: String,
-    onAuthSuccess: () -> Unit,
-    onAuthError: (String) -> Unit,
+    linkToCurrentUser: Boolean,
+    onSuccess: (isNewUser: Boolean) -> Unit,
+    onError: (String) -> Unit,
     scope: CoroutineScope
 ) {
     scope.launch {
         try {
-            val result = Firebase.auth.signInWithCredential(credential).await()
-            val cleanName = preferredDisplayName.trim()
-            val user = result.user
-            if (user != null && cleanName.isNotEmpty() && user.displayName.isNullOrBlank()) {
-                val profileUpdate = UserProfileChangeRequest.Builder()
-                    .setDisplayName(cleanName.take(60))
-                    .build()
-                runCatching { user.updateProfile(profileUpdate).await() }
+            val currentUser = Firebase.auth.currentUser
+            val result = if (linkToCurrentUser && currentUser != null) {
+                currentUser.linkWithCredential(credential).await()
+            } else {
+                Firebase.auth.signInWithCredential(credential).await()
             }
-            onAuthSuccess()
+            val isNewUser = result.additionalUserInfo?.isNewUser == true
+            val cleanPreferred = preferredDisplayName.trim().take(60)
+            val firebaseUser = result.user
+            if (cleanPreferred.isNotEmpty() && firebaseUser != null &&
+                (isNewUser || firebaseUser.displayName.isNullOrBlank())
+            ) {
+                val profileUpdate = UserProfileChangeRequest.Builder()
+                    .setDisplayName(cleanPreferred)
+                    .build()
+                runCatching { firebaseUser.updateProfile(profileUpdate).await() }
+            }
+            onSuccess(isNewUser)
         } catch (e: Exception) {
-            Log.e(TAG, "Phone credential sign-in failed", e)
-            onAuthError(e.localizedMessage ?: "Invalid verification code")
+            Log.e(TAG, "Phone OTP sign-in/link failed", e)
+            val msg = when (e) {
+                is FirebaseAuthInvalidCredentialsException ->
+                    "Incorrect SMS code. Please check the code and try again."
+                else -> e.localizedMessage ?: "Phone authentication failed."
+            }
+            onError(msg)
         }
     }
 }
@@ -218,4 +314,3 @@ fun signOutFromToKer(
         }
     }
 }
-

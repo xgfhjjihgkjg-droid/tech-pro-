@@ -1,8 +1,6 @@
 package com.example.ui.screens
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -25,12 +24,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Pin
-import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,33 +70,42 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.data.ContactSyncHelper
 import com.example.data.LocalAppStrings
 import com.example.data.attemptAutoSignIn
+import com.example.data.findActivity
 import com.example.data.onGoogleSignInClicked
-import com.example.data.signInWithPhoneCredential
-import com.example.data.startPhoneNumberVerification
+import com.example.data.sendPhoneOtp
+import com.example.data.verifyPhoneOtpCode
 import com.google.firebase.auth.PhoneAuthProvider
+import kotlinx.coroutines.delay
+
+private enum class AuthMode {
+    LOGIN,
+    CREATE
+}
 
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit
 ) {
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val strings = LocalAppStrings.current
 
-    var selectedMethod by rememberSaveable { mutableIntStateOf(0) } // 0 = Google, 1 = Phone
-    var isLoading by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    // Phone Auth state
-    var phoneInput by rememberSaveable { mutableStateOf("") }
-    var displayNameInput by rememberSaveable { mutableStateOf("") }
-    var otpInput by rememberSaveable { mutableStateOf("") }
+    var authMode by rememberSaveable { mutableStateOf(AuthMode.LOGIN) }
+    var usePhoneAuth by rememberSaveable { mutableStateOf(false) }
+    var preferredDisplayName by rememberSaveable { mutableStateOf("") }
+    var phoneNumberInput by rememberSaveable { mutableStateOf("") }
+    var otpCodeInput by rememberSaveable { mutableStateOf("") }
     var verificationId by rememberSaveable { mutableStateOf<String?>(null) }
     var resendToken by remember { mutableStateOf<PhoneAuthProvider.ForceResendingToken?>(null) }
+    var resendCountdownSeconds by remember { mutableIntStateOf(0) }
+    var sentPhoneDisplay by rememberSaveable { mutableStateOf("") }
+    var isLoading by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var infoMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         attemptAutoSignIn(
@@ -103,6 +115,13 @@ fun AuthScreen(
             onUnauthenticated = {},
             scope = scope
         )
+    }
+
+    LaunchedEffect(resendCountdownSeconds) {
+        if (resendCountdownSeconds > 0) {
+            delay(1000L)
+            resendCountdownSeconds -= 1
+        }
     }
 
     Box(
@@ -116,51 +135,63 @@ fun AuthScreen(
                     )
                 )
             )
-            .safeDrawingPadding(),
+            .safeDrawingPadding()
+            .imePadding(),
         contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 520.dp)
+                .widthIn(max = 480.dp)
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.Center
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(176.dp)
+                    .clip(RoundedCornerShape(28.dp))
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.img_auth_hero),
+                    contentDescription = "ToKer private messaging illustration",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(195.dp)
-                        .clip(RoundedCornerShape(28.dp))
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_auth_hero),
-                        contentDescription = "ToKer encrypted messaging illustration",
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        Color.Transparent,
-                                        MaterialTheme.colorScheme.background.copy(alpha = 0.88f)
-                                    )
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    MaterialTheme.colorScheme.background.copy(alpha = 0.92f)
                                 )
                             )
+                        )
+                )
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.displaySmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        fontWeight = FontWeight.Bold
                     )
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(18.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.displaySmall,
-                            color = MaterialTheme.colorScheme.onBackground
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
                         )
                         Text(
                             text = strings.authTagline,
@@ -169,383 +200,532 @@ fun AuthScreen(
                         )
                     }
                 }
-
-                Text(
-                    text = strings.encryptedLabel,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
-            Column(
-                modifier = Modifier.padding(top = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Segmented Auth Method Selector: Google vs Mobile Number
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        AuthMethodTab(
-                            selected = selectedMethod == 0,
-                            label = "Google",
-                            icon = Icons.Default.Shield,
-                            onClick = {
-                                selectedMethod = 0
-                                errorMessage = null
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("auth_tab_google")
-                        )
-                        AuthMethodTab(
-                            selected = selectedMethod == 1,
-                            label = stringResource(R.string.sign_in_tab_phone),
-                            icon = Icons.Default.PhoneAndroid,
-                            onClick = {
-                                selectedMethod = 1
-                                errorMessage = null
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("auth_tab_phone")
-                        )
-                    }
-                }
+            Spacer(modifier = Modifier.height(20.dp))
 
-                if (!errorMessage.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 3.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = errorMessage!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                }
-
-                if (selectedMethod == 0) {
-                    Button(
-                        onClick = {
-                            errorMessage = null
-                            isLoading = true
-                            onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = {
-                                    isLoading = false
-                                    onAuthSuccess()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            AuthModeTab(
+                                selected = authMode == AuthMode.LOGIN,
+                                label = stringResource(R.string.auth_mode_sign_in),
+                                icon = Icons.AutoMirrored.Filled.Login,
+                                onClick = {
+                                    authMode = AuthMode.LOGIN
+                                    errorMessage = null
+                                    infoMessage = null
                                 },
-                                onAuthError = { msg ->
-                                    isLoading = false
-                                    errorMessage = msg
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("auth_mode_signin")
+                            )
+                            AuthModeTab(
+                                selected = authMode == AuthMode.CREATE,
+                                label = stringResource(R.string.auth_mode_sign_up),
+                                icon = Icons.Default.PersonAdd,
+                                onClick = {
+                                    authMode = AuthMode.CREATE
+                                    errorMessage = null
+                                    infoMessage = null
                                 },
-                                scope = scope,
-                                onAuthCancelled = { isLoading = false }
-                            )
-                        },
-                        enabled = !isLoading,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp)
-                            .testTag("google_sign_in_button")
-                    ) {
-                        if (isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                strokeWidth = 2.5.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = strings.loginWithGoogle,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("auth_mode_signup")
                             )
                         }
                     }
-                } else {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(20.dp),
-                        tonalElevation = 2.dp,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (authMode == AuthMode.CREATE) {
+                                "First time here?"
+                            } else {
+                                "Welcome back"
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = when {
+                                usePhoneAuth && verificationId != null ->
+                                    "Enter the 6-digit SMS code sent to $sentPhoneDisplay."
+                                usePhoneAuth && authMode == AuthMode.CREATE ->
+                                    "Enter your phone number with country code to create your account."
+                                usePhoneAuth ->
+                                    "Enter your phone number to receive a one-time SMS code."
+                                authMode == AuthMode.CREATE ->
+                                    "Set your display name and create your private ToKer account in one tap."
+                                else ->
+                                    "Log in with your Google account to open your messages, stories, and contacts."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    AnimatedVisibility(visible = authMode == AuthMode.CREATE) {
+                        OutlinedTextField(
+                            value = preferredDisplayName,
+                            onValueChange = { if (it.length <= 40) preferredDisplayName = it },
+                            label = { Text(stringResource(R.string.auth_preferred_name_label)) },
+                            leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("signup_display_name_input")
+                        )
+                    }
+
+                    if (!infoMessage.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            if (verificationId == null) {
-                                OutlinedTextField(
-                                    value = displayNameInput,
-                                    onValueChange = { if (it.length <= 40) displayNameInput = it },
-                                    label = { Text(strings.nameLabel) },
-                                    leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("phone_display_name_input")
-                                )
+                            Text(
+                                text = infoMessage!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
 
-                                OutlinedTextField(
-                                    value = phoneInput,
-                                    onValueChange = { raw ->
-                                        val filtered = raw.filter { it.isDigit() || it == '+' || it == ' ' || it == '-' }
-                                        if (filtered.length <= 20) phoneInput = filtered
-                                    },
-                                    label = { Text("+91 98765 43210") },
-                                    placeholder = { Text("+1 555 010 9999") },
-                                    leadingIcon = { Icon(Icons.Default.PhoneAndroid, contentDescription = null) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("phone_number_input")
+                    if (!errorMessage.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = errorMessage!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
                                 )
-
-                                Button(
-                                    onClick = {
-                                        val normalized = normalizeE164Phone(phoneInput)
-                                        if (normalized == null) {
-                                            errorMessage = "Enter a valid mobile number with country code (e.g. +15550109999)."
-                                            return@Button
-                                        }
-                                        val hostActivity = activity
-                                        if (hostActivity == null) {
-                                            errorMessage = "Unable to access Activity for SMS verification."
-                                            return@Button
-                                        }
-                                        errorMessage = null
-                                        isLoading = true
-                                        startPhoneNumberVerification(
-                                            activity = hostActivity,
-                                            phoneNumberE164 = normalized,
-                                            resendToken = resendToken,
-                                            onCodeSent = { vId, token ->
-                                                isLoading = false
-                                                verificationId = vId
-                                                resendToken = token
-                                            },
-                                            onAutoVerified = { credential ->
-                                                signInWithPhoneCredential(
-                                                    credential = credential,
-                                                    preferredDisplayName = displayNameInput,
-                                                    onAuthSuccess = {
-                                                        isLoading = false
-                                                        onAuthSuccess()
-                                                    },
-                                                    onAuthError = { msg ->
-                                                        isLoading = false
-                                                        errorMessage = msg
-                                                    },
-                                                    scope = scope
-                                                )
-                                            },
-                                            onError = { msg ->
-                                                isLoading = false
-                                                errorMessage = msg
+                                if (usePhoneAuth) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            usePhoneAuth = false
+                                            errorMessage = null
+                                            infoMessage = null
+                                            isLoading = true
+                                            val desiredName = if (authMode == AuthMode.CREATE) {
+                                                preferredDisplayName
+                                            } else {
+                                                ""
                                             }
+                                            onGoogleSignInClicked(
+                                                context = context,
+                                                credentialManager = credentialManager,
+                                                preferredDisplayName = desiredName,
+                                                onAuthSuccess = {
+                                                    isLoading = false
+                                                    onAuthSuccess()
+                                                },
+                                                onAuthError = { msg ->
+                                                    isLoading = false
+                                                    errorMessage = msg
+                                                },
+                                                scope = scope,
+                                                onAuthCancelled = { isLoading = false }
+                                            )
+                                        },
+                                        enabled = !isLoading,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("phone_fallback_google_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AccountCircle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
                                         )
-                                    },
-                                    enabled = !isLoading && phoneInput.isNotBlank(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("send_otp_button")
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            strokeWidth = 2.5.dp
-                                        )
-                                    } else {
-                                        Icon(Icons.Default.Sms, contentDescription = null, modifier = Modifier.size(19.dp))
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = strings.sendButtonLabel,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
+                                            if (authMode == AuthMode.CREATE) {
+                                                stringResource(R.string.auth_sign_up_cta)
+                                            } else {
+                                                stringResource(R.string.auth_sign_in_cta)
+                                            }
                                         )
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if (!usePhoneAuth) {
+                        Button(
+                            onClick = {
+                                errorMessage = null
+                                infoMessage = null
+                                isLoading = true
+                                val desiredName = if (authMode == AuthMode.CREATE) {
+                                    preferredDisplayName
+                                } else {
+                                    ""
+                                }
+                                onGoogleSignInClicked(
+                                    context = context,
+                                    credentialManager = credentialManager,
+                                    preferredDisplayName = desiredName,
+                                    onAuthSuccess = {
+                                        isLoading = false
+                                        onAuthSuccess()
+                                    },
+                                    onAuthError = { msg ->
+                                        isLoading = false
+                                        errorMessage = msg
+                                    },
+                                    scope = scope,
+                                    onAuthCancelled = { isLoading = false }
+                                )
+                            },
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .testTag("google_sign_in_button")
+                        ) {
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.5.dp
+                                )
                             } else {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = if (authMode == AuthMode.LOGIN) {
+                                        stringResource(R.string.auth_sign_in_cta)
+                                    } else {
+                                        stringResource(R.string.auth_sign_up_cta)
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    } else {
+                        if (verificationId == null) {
+                            OutlinedTextField(
+                                value = phoneNumberInput,
+                                onValueChange = { if (it.length <= 24) phoneNumberInput = it },
+                                label = { Text(stringResource(R.string.sign_in_tab_phone)) },
+                                placeholder = { Text(stringResource(R.string.phone_number_hint)) },
+                                leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("phone_number_input")
+                            )
+
+                            Button(
+                                onClick = {
+                                    val activity = context.findActivity()
+                                    if (activity == null) {
+                                        errorMessage = "Unable to access host activity for SMS verification."
+                                        return@Button
+                                    }
+                                    val normalized = ContactSyncHelper.normalizeE164OrDigits(phoneNumberInput)
+                                    errorMessage = null
+                                    infoMessage = null
+                                    isLoading = true
+                                    sendPhoneOtp(
+                                        activity = activity,
+                                        rawPhoneNumber = phoneNumberInput,
+                                        resendToken = null,
+                                        preferredDisplayName = if (authMode == AuthMode.CREATE) preferredDisplayName else "",
+                                        linkToCurrentUser = false,
+                                        onCodeSent = { verId, token ->
+                                            isLoading = false
+                                            verificationId = verId
+                                            resendToken = token
+                                            sentPhoneDisplay = normalized
+                                            resendCountdownSeconds = 60
+                                            infoMessage = "SMS OTP sent to $normalized"
+                                        },
+                                        onAutoVerified = {
+                                            isLoading = false
+                                            onAuthSuccess()
+                                        },
+                                        onError = { msg ->
+                                            isLoading = false
+                                            errorMessage = msg
+                                        },
+                                        scope = scope
+                                    )
+                                },
+                                enabled = !isLoading && phoneNumberInput.isNotBlank(),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(54.dp)
+                                    .testTag("phone_send_otp_button")
+                            ) {
+                                if (isLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        strokeWidth = 2.5.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Sms,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
                                     Text(
-                                        text = normalizeE164Phone(phoneInput) ?: phoneInput,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(12.dp)
+                                        text = stringResource(R.string.auth_phone_create_cta),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
                                     )
                                 }
+                            }
+                        } else {
+                            OutlinedTextField(
+                                value = otpCodeInput,
+                                onValueChange = { next ->
+                                    val digits = next.filter { it.isDigit() }
+                                    if (digits.length <= 8) otpCodeInput = digits
+                                },
+                                label = { Text(stringResource(R.string.otp_code_hint)) },
+                                placeholder = { Text("123456") },
+                                leadingIcon = { Icon(Icons.Default.Pin, contentDescription = null) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("phone_otp_code_input")
+                            )
 
-                                OutlinedTextField(
-                                    value = otpInput,
-                                    onValueChange = { raw ->
-                                        val digits = raw.filter { it.isDigit() }
-                                        if (digits.length <= 6) otpInput = digits
-                                    },
-                                    label = { Text("OTP") },
-                                    leadingIcon = { Icon(Icons.Default.Pin, contentDescription = null) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("otp_code_input")
-                                )
+                            Button(
+                                onClick = {
+                                    val verId = verificationId ?: return@Button
+                                    errorMessage = null
+                                    isLoading = true
+                                    verifyPhoneOtpCode(
+                                        verificationId = verId,
+                                        smsCode = otpCodeInput,
+                                        preferredDisplayName = if (authMode == AuthMode.CREATE) preferredDisplayName else "",
+                                        linkToCurrentUser = false,
+                                        onSuccess = {
+                                            isLoading = false
+                                            onAuthSuccess()
+                                        },
+                                        onError = { msg ->
+                                            isLoading = false
+                                            errorMessage = msg
+                                        },
+                                        scope = scope
+                                    )
+                                },
+                                enabled = !isLoading && otpCodeInput.length >= 4,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(54.dp)
+                                    .testTag("phone_verify_otp_button")
+                            ) {
+                                if (isLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        strokeWidth = 2.5.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.VerifiedUser,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = stringResource(R.string.auth_phone_verify_cta),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
 
-                                Button(
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
                                     onClick = {
-                                        val vId = verificationId ?: return@Button
-                                        val code = otpInput.trim()
-                                        if (code.length < 6) {
-                                            errorMessage = strings.wrongPinError
-                                            return@Button
-                                        }
+                                        verificationId = null
+                                        otpCodeInput = ""
+                                        infoMessage = null
+                                        errorMessage = null
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("phone_change_number_button")
+                                ) {
+                                    Text("Change Number")
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val activity = context.findActivity() ?: return@OutlinedButton
                                         errorMessage = null
                                         isLoading = true
-                                        val cred = PhoneAuthProvider.getCredential(vId, code)
-                                        signInWithPhoneCredential(
-                                            credential = cred,
-                                            preferredDisplayName = displayNameInput,
-                                            onAuthSuccess = {
+                                        sendPhoneOtp(
+                                            activity = activity,
+                                            rawPhoneNumber = sentPhoneDisplay.ifBlank { phoneNumberInput },
+                                            resendToken = resendToken,
+                                            preferredDisplayName = if (authMode == AuthMode.CREATE) preferredDisplayName else "",
+                                            linkToCurrentUser = false,
+                                            onCodeSent = { verId, token ->
+                                                isLoading = false
+                                                verificationId = verId
+                                                resendToken = token
+                                                resendCountdownSeconds = 60
+                                                infoMessage = "New SMS OTP sent to $sentPhoneDisplay"
+                                            },
+                                            onAutoVerified = {
                                                 isLoading = false
                                                 onAuthSuccess()
                                             },
-                                            onAuthError = { msg ->
+                                            onError = { msg ->
                                                 isLoading = false
                                                 errorMessage = msg
                                             },
                                             scope = scope
                                         )
                                     },
-                                    enabled = !isLoading && otpInput.length == 6,
-                                    shape = RoundedCornerShape(16.dp),
+                                    enabled = !isLoading && resendCountdownSeconds == 0,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("verify_otp_button")
+                                        .heightIn(min = 48.dp)
+                                        .testTag("phone_resend_otp_button")
                                 ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            strokeWidth = 2.5.dp
-                                        )
-                                    } else {
-                                        Icon(Icons.Default.RadioButtonChecked, contentDescription = null, modifier = Modifier.size(19.dp))
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = strings.verifyLabel,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    TextButton(
-                                        onClick = {
-                                            verificationId = null
-                                            otpInput = ""
-                                            errorMessage = null
-                                        },
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("change_phone_button")
-                                    ) {
-                                        Text("Change Number")
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = {
-                                            val normalized = normalizeE164Phone(phoneInput) ?: return@OutlinedButton
-                                            val hostActivity = activity ?: return@OutlinedButton
-                                            errorMessage = null
-                                            isLoading = true
-                                            startPhoneNumberVerification(
-                                                activity = hostActivity,
-                                                phoneNumberE164 = normalized,
-                                                resendToken = resendToken,
-                                                onCodeSent = { vId, token ->
-                                                    isLoading = false
-                                                    verificationId = vId
-                                                    resendToken = token
-                                                },
-                                                onAutoVerified = { credential ->
-                                                    signInWithPhoneCredential(
-                                                        credential = credential,
-                                                        preferredDisplayName = displayNameInput,
-                                                        onAuthSuccess = {
-                                                            isLoading = false
-                                                            onAuthSuccess()
-                                                        },
-                                                        onAuthError = { msg ->
-                                                            isLoading = false
-                                                            errorMessage = msg
-                                                        },
-                                                        scope = scope
-                                                    )
-                                                },
-                                                onError = { msg ->
-                                                    isLoading = false
-                                                    errorMessage = msg
-                                                }
-                                            )
-                                        },
-                                        enabled = !isLoading,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("resend_otp_button")
-                                    ) {
-                                        Text("Resend Code")
-                                    }
+                                    val resendLabel = stringResource(R.string.auth_phone_resend_cta)
+                                    Text(
+                                        if (resendCountdownSeconds > 0) {
+                                            "$resendLabel (${resendCountdownSeconds}s)"
+                                        } else {
+                                            resendLabel
+                                        }
+                                    )
                                 }
                             }
                         }
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        TextButton(
+                            onClick = {
+                                usePhoneAuth = !usePhoneAuth
+                                verificationId = null
+                                otpCodeInput = ""
+                                errorMessage = null
+                                infoMessage = null
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("auth_toggle_phone_button")
+                        ) {
+                            Icon(
+                                imageVector = if (usePhoneAuth) Icons.Default.AccountCircle else Icons.Default.Phone,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (usePhoneAuth) {
+                                    "Back to Google Sign-In"
+                                } else {
+                                    "Or use Phone Number (SMS OTP)"
+                                },
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
                 }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.auth_footer_security_note),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
 }
 
 @Composable
-private fun AuthMethodTab(
+private fun AuthModeTab(
     selected: Boolean,
     label: String,
     icon: ImageVector,
@@ -583,15 +763,4 @@ private fun AuthMethodTab(
             )
         }
     }
-}
-
-private fun normalizeE164Phone(raw: String): String? {
-    val compact = raw.trim().replace(Regex("[\\s\\-()]"), "")
-    return if (Regex("^\\+[1-9]\\d{6,14}$").matches(compact)) compact else null
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }

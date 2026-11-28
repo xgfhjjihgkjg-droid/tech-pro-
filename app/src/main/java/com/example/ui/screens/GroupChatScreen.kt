@@ -865,9 +865,11 @@ fun GroupChatScreen(
             ) {
                 val successList = (messagesState as? UiState.Success<List<DecryptedGroupMessageUi>>)?.data ?: emptyList()
                 val pinnedId = group?.pinnedMessageId
-                val pinnedIndex = if (!pinnedId.isNullOrBlank()) {
-                    successList.indexOfFirst { it.raw.id == pinnedId }
-                } else -1
+                val pinnedIndex = remember(successList, pinnedId) {
+                    if (!pinnedId.isNullOrBlank()) {
+                        successList.indexOfFirst { it.raw.id == pinnedId }
+                    } else -1
+                }
                 if (pinnedIndex >= 0) {
                     val pinnedMsg = successList[pinnedIndex]
                     PinnedMessageBanner(
@@ -903,7 +905,7 @@ fun GroupChatScreen(
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                item {
+                                item(key = "group_e2ee_header", contentType = "e2ee_header") {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -914,7 +916,11 @@ fun GroupChatScreen(
                                     }
                                 }
 
-                                items(state.data, key = { it.raw.id }) { msgUi ->
+                                items(
+                                    items = state.data,
+                                    key = { it.raw.id },
+                                    contentType = { "group_message" }
+                                ) { msgUi ->
                                     val isMine = msgUi.raw.senderId == currentUserId
                                     val senderDir = dirMap[msgUi.raw.senderId]
                                     SwipeToReplyContainer(

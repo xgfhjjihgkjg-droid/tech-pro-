@@ -64,6 +64,14 @@ import com.example.ui.theme.StatusBusy
 import com.example.ui.theme.StatusOffline
 import com.example.ui.theme.StatusOnline
 import com.google.firebase.Timestamp
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -81,6 +89,31 @@ fun presenceColor(status: PresenceStatus): Color = when (status) {
     PresenceStatus.OFFLINE -> StatusOffline
 }
 
+private fun extractAvatarInitials(name: String): String {
+    var firstChar: Char? = null
+    var secondChar: Char? = null
+    var inWord = false
+    for (ch in name) {
+        if (ch.isWhitespace()) {
+            inWord = false
+        } else if (!inWord) {
+            inWord = true
+            val upper = ch.uppercaseChar()
+            if (firstChar == null) {
+                firstChar = upper
+            } else {
+                secondChar = upper
+                break
+            }
+        }
+    }
+    return when {
+        firstChar == null -> "?"
+        secondChar == null -> firstChar.toString()
+        else -> "$firstChar$secondChar"
+    }
+}
+
 @Composable
 fun UserAvatarWithPresence(
     name: String,
@@ -90,10 +123,14 @@ fun UserAvatarWithPresence(
     showPresenceDot: Boolean = true,
     avatarBase64: String? = null,
     hideAvatar: Boolean = false,
+    presenceDotTestTag: String? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val dotColor by animateColorAsState(targetValue = presenceColor(presence), label = "presenceColor")
     val decodedBase64 = rememberDecodedBase64Bitmap(if (hideAvatar) null else avatarBase64)
+    val preferPhotoUrl = !photoUrl.isNullOrBlank() &&
+        (decodedBase64 == null || photoUrl.contains("firebasestorage", ignoreCase = true))
 
     Box(modifier = modifier.size(size)) {
         Box(
@@ -103,44 +140,54 @@ fun UserAvatarWithPresence(
                 .background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center
         ) {
-            if (!hideAvatar && decodedBase64 != null) {
+            val initials = extractAvatarInitials(name)
+            Text(
+                text = initials,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                fontWeight = FontWeight.Bold
+            )
+
+            if (!hideAvatar && preferPhotoUrl) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(photoUrl)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = "$name avatar",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            } else if (!hideAvatar && decodedBase64 != null) {
                 Image(
                     bitmap = decodedBase64,
                     contentDescription = "$name avatar",
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop
                 )
-            } else if (!hideAvatar && !photoUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = photoUrl,
-                    contentDescription = "$name avatar",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-            } else {
-                val initials = name.trim()
-                    .split(Regex("\\s+"))
-                    .filter { it.isNotEmpty() }
-                    .take(2)
-                    .joinToString("") { it.first().uppercase() }
-                    .ifEmpty { "?" }
-                Text(
-                    text = initials,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontWeight = FontWeight.Bold
-                )
             }
         }
         if (showPresenceDot) {
-            val dotSize = (size * 0.28f).coerceIn(10.dp, 16.dp)
+            val dotSize = (size * 0.30f).coerceIn(11.dp, 16.dp)
+            val statusDescription = when (presence) {
+                PresenceStatus.ONLINE -> "Online"
+                PresenceStatus.AWAY -> "Away"
+                PresenceStatus.BUSY -> "Busy"
+                PresenceStatus.OFFLINE -> "Offline"
+            }
+            val dotBaseModifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(dotSize)
+                .clip(CircleShape)
+                .background(dotColor)
+                .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                .semantics { contentDescription = statusDescription }
             Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .size(dotSize)
-                    .clip(CircleShape)
-                    .background(dotColor)
-                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                modifier = if (presenceDotTestTag != null) {
+                    dotBaseModifier.testTag(presenceDotTestTag)
+                } else {
+                    dotBaseModifier
+                }
             )
         }
     }
@@ -344,6 +391,116 @@ fun shareCallLink(
     context.startActivity(Intent.createChooser(intent, chooserTitle))
 }
 
+enum class AvatarPreset(
+    val id: String,
+    val label: String,
+    val startColorHex: Int,
+    val endColorHex: Int
+) {
+    EMERALD("emerald", "Emerald", 0xFF0D8A6A.toInt(), 0xFF34D399.toInt()),
+    COBALT("cobalt", "Cobalt", 0xFF1D4ED8.toInt(), 0xFF60A5FA.toInt()),
+    SUNSET("sunset", "Sunset", 0xFFEA580C.toInt(), 0xFFFBBF24.toInt()),
+    VIOLET("violet", "Violet", 0xFF6D28D9.toInt(), 0xFFC4B5FD.toInt()),
+    ROSE("rose", "Rose", 0xFFBE185D.toInt(), 0xFFF472B6.toInt()),
+    OBSIDIAN("obsidian", "Slate", 0xFF1F2937.toInt(), 0xFF6B7280.toInt())
+}
+
+suspend fun renderPresetAvatarToJpegBytes(
+    preset: AvatarPreset,
+    displayName: String
+): ByteArray = withContext(Dispatchers.Default) {
+    val size = 384
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+
+    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = LinearGradient(
+            0f,
+            0f,
+            size.toFloat(),
+            size.toFloat(),
+            preset.startColorHex,
+            preset.endColorHex,
+            Shader.TileMode.CLAMP
+        )
+    }
+    canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), bgPaint)
+
+    val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.argb(46, 255, 255, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 10f
+    }
+    canvas.drawCircle(size / 2f, size / 2f, size * 0.39f, ringPaint)
+
+    val initials = extractAvatarInitials(displayName.ifBlank { "ToKer" })
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        textSize = 136f
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    val textY = size / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+    canvas.drawText(initials, size / 2f, textY, textPaint)
+
+    val baos = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, baos)
+    bitmap.recycle()
+    baos.toByteArray()
+}
+
+suspend fun compressAvatarToJpegBytes(
+    context: Context,
+    uri: Uri,
+    maxDimension: Int = 512,
+    targetBytes: Int = 180_000
+): ByteArray? = withContext(Dispatchers.IO) {
+    try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+
+        var sampleSize = 1
+        val maxDim = max(bounds.outWidth, bounds.outHeight)
+        while (maxDim / sampleSize > maxDimension * 2) {
+            sampleSize *= 2
+        }
+
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, opts)
+        } ?: return@withContext null
+
+        val scale = maxDimension.toFloat() / max(decoded.width, decoded.height).toFloat()
+        val scaled = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                decoded,
+                (decoded.width * scale).roundToInt().coerceAtLeast(1),
+                (decoded.height * scale).roundToInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            decoded
+        }
+
+        val baos = ByteArrayOutputStream()
+        var quality = 88
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+        while (baos.size() > targetBytes && quality > 40) {
+            baos.reset()
+            quality -= 8
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+        }
+        if (scaled !== decoded) decoded.recycle()
+        scaled.recycle()
+        baos.toByteArray()
+    } catch (_: Exception) {
+        null
+    }
+}
+
 suspend fun compressAvatarToBase64(context: Context, uri: Uri): String? =
     withContext(Dispatchers.IO) {
         try {
@@ -404,8 +561,64 @@ private object ToKerBitmapCache {
     }
 }
 
-private fun base64CacheKey(base64: String): String =
-    "b64_${base64.length}_${base64.hashCode()}"
+private fun base64CacheKey(base64: String): String {
+    val len = base64.length
+    val head = base64.take(12)
+    val mid = if (len > 24) base64.substring(len / 2 - 4, len / 2 + 4) else ""
+    val tail = if (len > 12) base64.takeLast(12) else ""
+    return "b64_${len}_${base64.hashCode()}_${head}_${mid}_${tail}"
+}
+
+private object ThreadLocalDateFormatters {
+    private val hmFormatter = ThreadLocal.withInitial {
+        Pair(Locale.getDefault(), SimpleDateFormat("HH:mm", Locale.getDefault()))
+    }
+    private val monthDayFormatter = ThreadLocal.withInitial {
+        Pair(Locale.getDefault(), SimpleDateFormat("MMM d", Locale.getDefault()))
+    }
+    private val monthDayTimeFormatter = ThreadLocal.withInitial {
+        Pair(Locale.getDefault(), SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()))
+    }
+
+    fun formatHm(date: Date): String {
+        val currentLocale = Locale.getDefault()
+        val pair = hmFormatter.get()
+        val sdf = if (pair != null && pair.first == currentLocale) {
+            pair.second
+        } else {
+            SimpleDateFormat("HH:mm", currentLocale).also {
+                hmFormatter.set(currentLocale to it)
+            }
+        }
+        return sdf.format(date)
+    }
+
+    fun formatMonthDay(date: Date): String {
+        val currentLocale = Locale.getDefault()
+        val pair = monthDayFormatter.get()
+        val sdf = if (pair != null && pair.first == currentLocale) {
+            pair.second
+        } else {
+            SimpleDateFormat("MMM d", currentLocale).also {
+                monthDayFormatter.set(currentLocale to it)
+            }
+        }
+        return sdf.format(date)
+    }
+
+    fun formatMonthDayTime(date: Date): String {
+        val currentLocale = Locale.getDefault()
+        val pair = monthDayTimeFormatter.get()
+        val sdf = if (pair != null && pair.first == currentLocale) {
+            pair.second
+        } else {
+            SimpleDateFormat("MMM d, HH:mm", currentLocale).also {
+                monthDayTimeFormatter.set(currentLocale to it)
+            }
+        }
+        return sdf.format(date)
+    }
+}
 
 @Composable
 fun rememberDecodedBase64Bitmap(base64: String?): ImageBitmap? {
@@ -482,14 +695,14 @@ fun formatRelativeTimestamp(timestamp: Timestamp?): String {
     return when {
         diff < 60_000L -> "Just now"
         diff < 3_600_000L -> "${diff / 60_000L}m ago"
-        diff < 86_400_000L -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(millis))
-        else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(millis))
+        diff < 86_400_000L -> ThreadLocalDateFormatters.formatHm(Date(millis))
+        else -> ThreadLocalDateFormatters.formatMonthDay(Date(millis))
     }
 }
 
 fun formatTimeOnly(timestamp: Timestamp?): String {
     val date = timestamp?.toDate() ?: Date()
-    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(date)
+    return ThreadLocalDateFormatters.formatHm(date)
 }
 
 fun isVisibleForAudience(audience: PrivacyAudience, isSavedContact: Boolean): Boolean =
@@ -498,6 +711,26 @@ fun isVisibleForAudience(audience: PrivacyAudience, isSavedContact: Boolean): Bo
         PrivacyAudience.CONTACTS -> isSavedContact
         PrivacyAudience.NOBODY -> false
     }
+
+fun resolveEffectivePresence(
+    presence: PresenceStatus,
+    lastSeenAt: Timestamp?,
+    visibility: PrivacyAudience = PrivacyAudience.EVERYONE,
+    isSavedContact: Boolean = true,
+    nowMillis: Long = System.currentTimeMillis(),
+    staleThresholdMillis: Long = 180_000L
+): PresenceStatus {
+    if (!isVisibleForAudience(visibility, isSavedContact)) {
+        return PresenceStatus.OFFLINE
+    }
+    if (presence == PresenceStatus.ONLINE && lastSeenAt != null) {
+        val ageMillis = nowMillis - lastSeenAt.toDate().time
+        if (ageMillis > staleThresholdMillis) {
+            return PresenceStatus.OFFLINE
+        }
+    }
+    return presence
+}
 
 fun formatLastSeen(
     lastSeenAt: Timestamp?,
@@ -508,18 +741,24 @@ fun formatLastSeen(
     if (!isVisibleForAudience(visibility, isSavedContact)) {
         return "E2EE Private"
     }
-    if (presence == PresenceStatus.ONLINE) {
+    val effectivePresence = resolveEffectivePresence(
+        presence = presence,
+        lastSeenAt = lastSeenAt,
+        visibility = visibility,
+        isSavedContact = isSavedContact
+    )
+    if (effectivePresence == PresenceStatus.ONLINE) {
         return "Online"
     }
     if (lastSeenAt == null) {
-        return presence.label
+        return effectivePresence.label
     }
     val millis = lastSeenAt.toDate().time
     val diff = System.currentTimeMillis() - millis
     return when {
         diff < 60_000L -> "Last seen just now"
         diff < 3_600_000L -> "Last seen ${diff / 60_000L}m ago"
-        diff < 86_400_000L -> "Last seen today at ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(millis))}"
-        else -> "Last seen ${SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(millis))}"
+        diff < 86_400_000L -> "Last seen today at ${ThreadLocalDateFormatters.formatHm(Date(millis))}"
+        else -> "Last seen ${ThreadLocalDateFormatters.formatMonthDayTime(Date(millis))}"
     }
 }

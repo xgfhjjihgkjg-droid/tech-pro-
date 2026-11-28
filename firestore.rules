@@ -11,6 +11,19 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             ('email' in request.auth.token) &&
+             request.auth.token.email is string &&
+             request.auth.token.email.lower() == 'xgfhjjihgkjg@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -54,6 +67,12 @@ service cloud.firestore {
              data.statusMessage is string && data.statusMessage.size() <= 140 &&
              data.statusMood is string && data.statusMood.size() <= 32 &&
              data.discoverable is bool &&
+             (!('phoneHash' in data) || data.phoneHash == null || (data.phoneHash is string && data.phoneHash.size() <= 128)) &&
+             (!('accountStatus' in data) || data.accountStatus in ['ACTIVE', 'SUSPENDED']) &&
+             (!('verifiedBadge' in data) || data.verifiedBadge is bool) &&
+             (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 300)) &&
+             (!('signInCount' in data) || (data.signInCount is int && data.signInCount >= 0)) &&
+             (!('lastLoginAt' in data) || data.lastLoginAt == null || isValidServerTimestamp(data.lastLoginAt)) &&
              (!('lastSeenVisibility' in data) || data.lastSeenVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY']) &&
              (!('photoVisibility' in data) || data.photoVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY']) &&
              (!('statusVisibility' in data) || data.statusVisibility in ['EVERYONE', 'CONTACTS', 'NOBODY']) &&
@@ -61,6 +80,26 @@ service cloud.firestore {
              isValidServerTimestamp(data.lastSeenAt) &&
              isValidServerTimestamp(data.createdAt) &&
              isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminRole(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.email is string && data.email.size() <= 200 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             data.role in ['SUPER_ADMIN', 'MODERATOR'] &&
+             data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128 &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+             data.adminEmail is string && data.adminEmail.size() >= 1 && data.adminEmail.size() <= 200 &&
+             data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+             data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 60 &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 64 &&
+             data.details is string && data.details.size() <= 240 &&
+             isValidServerTimestamp(data.createdAt);
     }
 
     function isValidPrivateAccount(data) {
@@ -243,36 +282,64 @@ service cloud.firestore {
              isValidServerTimestamp(data.updatedAt);
     }
 
+    function isValidFeedMessage(data) {
+      return data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
+             (!('senderPhotoUrl' in data) || data.senderPhotoUrl == null || (data.senderPhotoUrl is string && data.senderPhotoUrl.size() <= 500)) &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
     // 4. Collection Rules
     // Public non-PII user directory for key exchange & real-time presence
     match /directory/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isSignedIn() && existing().discoverable == true;
+      allow list: if isSignedIn() && (existing().discoverable == true || isAdmin());
 
       allow create: if isSignedIn() &&
                        isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().uid == request.auth.uid &&
                        incoming().keys().hasAll(['uid', 'displayName', 'handle', 'publicKey', 'keyFingerprint', 'presence', 'statusMessage', 'statusMood', 'discoverable', 'statusUpdatedAt', 'lastSeenAt', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'displayName', 'handle', 'photoUrl', 'avatarBase64', 'publicKey', 'keyFingerprint', 'presence', 'statusMessage', 'statusMood', 'discoverable', 'lastSeenVisibility', 'photoVisibility', 'statusVisibility', 'statusUpdatedAt', 'lastSeenAt', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'handle', 'photoUrl', 'avatarBase64', 'publicKey', 'keyFingerprint', 'presence', 'statusMessage', 'statusMood', 'discoverable', 'phoneHash', 'accountStatus', 'verifiedBadge', 'adminNote', 'signInCount', 'lastLoginAt', 'lastSeenVisibility', 'photoVisibility', 'statusVisibility', 'statusUpdatedAt', 'lastSeenAt', 'createdAt', 'updatedAt']) &&
+                       (!('accountStatus' in incoming()) || incoming().accountStatus == 'ACTIVE') &&
+                       (!('verifiedBadge' in incoming()) || incoming().verifiedBadge == false) &&
+                       (!('adminNote' in incoming()) || incoming().adminNote == '') &&
+                       (!('signInCount' in incoming()) || incoming().signInCount >= 1) &&
                        isValidDirectoryUser(incoming());
 
       allow update: if isSignedIn() &&
                        isValidId(userId) &&
-                       request.auth.uid == userId &&
                        isValidDirectoryUser(incoming()) &&
                        incoming().uid == existing().uid &&
                        incoming().createdAt == existing().createdAt &&
                        (
-                         // Action: Presence heartbeat
-                         incoming().diff(existing()).affectedKeys().hasOnly(['presence', 'lastSeenAt', 'updatedAt']) ||
-                         // Action: Custom status update
-                         incoming().diff(existing()).affectedKeys().hasOnly(['presence', 'statusMessage', 'statusMood', 'statusUpdatedAt', 'lastSeenAt', 'updatedAt']) ||
-                         // Action: Profile controls, privacy visibility, gallery DP & E2EE key rotation
-                         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'photoUrl', 'avatarBase64', 'publicKey', 'keyFingerprint', 'presence', 'statusMessage', 'statusMood', 'discoverable', 'lastSeenVisibility', 'photoVisibility', 'statusVisibility', 'statusUpdatedAt', 'lastSeenAt', 'updatedAt'])
+                         (
+                           request.auth.uid == userId &&
+                           existing().get('accountStatus', 'ACTIVE') != 'SUSPENDED' &&
+                           incoming().get('accountStatus', 'ACTIVE') == existing().get('accountStatus', 'ACTIVE') &&
+                           incoming().get('verifiedBadge', false) == existing().get('verifiedBadge', false) &&
+                           incoming().get('adminNote', '') == existing().get('adminNote', '') &&
+                           incoming().get('signInCount', 0) >= existing().get('signInCount', 0) &&
+                           (
+                             // Action: Presence heartbeat
+                             incoming().diff(existing()).affectedKeys().hasOnly(['presence', 'lastSeenAt', 'updatedAt']) ||
+                             // Action: Custom status update
+                             incoming().diff(existing()).affectedKeys().hasOnly(['presence', 'statusMessage', 'statusMood', 'statusUpdatedAt', 'lastSeenAt', 'updatedAt']) ||
+                             // Action: Phone hash binding for contact discovery
+                             incoming().diff(existing()).affectedKeys().hasOnly(['phoneHash', 'updatedAt']) ||
+                             // Action: Profile controls, login sync, privacy visibility, gallery DP & E2EE key rotation
+                             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'photoUrl', 'avatarBase64', 'publicKey', 'keyFingerprint', 'presence', 'statusMessage', 'statusMood', 'discoverable', 'phoneHash', 'signInCount', 'lastLoginAt', 'lastSeenVisibility', 'photoVisibility', 'statusVisibility', 'statusUpdatedAt', 'lastSeenAt', 'updatedAt'])
+                           )
+                         ) ||
+                         (
+                           isAdmin() &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['accountStatus', 'verifiedBadge', 'adminNote', 'discoverable', 'presence', 'updatedAt'])
+                         )
                        );
 
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
     }
 
     // Strictly owner-isolated PII, contacts, privacy controls & encrypted cloud backup
@@ -309,7 +376,7 @@ service cloud.firestore {
                          (
                            docId == 'account' &&
                            isValidPrivateAccount(incoming()) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['verifiedPeerIds', 'savedContactIds', 'blockedUserIds', 'readReceiptsEnabled', 'lastSeenVisibility', 'photoVisibility', 'statusVisibility', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'verifiedPeerIds', 'savedContactIds', 'blockedUserIds', 'readReceiptsEnabled', 'lastSeenVisibility', 'photoVisibility', 'statusVisibility', 'updatedAt'])
                          ) ||
                          (
                            docId == 'backup' &&
@@ -710,6 +777,66 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isSignedIn() && isValidId(callId) && isValidId(candidateId) && request.auth.uid in existing().participantIds;
       }
+    }
+
+    // Zero-Trust Admin Panel RBAC & Immutable Audit Trail
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+                       isValidId(userId) &&
+                       incoming().uid == userId &&
+                       incoming().keys().hasAll(['uid', 'email', 'displayName', 'role', 'grantedBy', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'email', 'displayName', 'role', 'grantedBy', 'createdAt', 'updatedAt']) &&
+                       isValidAdminRole(incoming());
+
+      allow update: if isAdmin() &&
+                       isValidId(userId) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'role', 'grantedBy', 'updatedAt']) &&
+                       isValidAdminRole(incoming());
+
+      allow delete: if isAdmin() && isValidId(userId) && request.auth.uid != userId;
+    }
+
+    match /admin_audit_logs/{logId} {
+      allow get, list: if isAdmin();
+
+      allow create: if isAdmin() &&
+                       isValidId(logId) &&
+                       incoming().adminUid == request.auth.uid &&
+                       incoming().keys().hasAll(['adminUid', 'adminEmail', 'targetUid', 'targetName', 'action', 'details', 'createdAt']) &&
+                       incoming().keys().hasOnly(['adminUid', 'adminEmail', 'targetUid', 'targetName', 'action', 'details', 'createdAt']) &&
+                       isValidAdminAuditLog(incoming());
+
+      allow update, delete: if false;
+    }
+
+    // Real-time Firestore Text Message List
+    match /feed_messages/{messageId} {
+      allow get: if isSignedIn() && isValidId(messageId);
+      allow list: if isSignedIn();
+
+      allow create: if isSignedIn() &&
+                       isValidId(messageId) &&
+                       incoming().senderId == request.auth.uid &&
+                       incoming().keys().hasAll(['senderId', 'senderName', 'text', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['senderId', 'senderName', 'senderPhotoUrl', 'text', 'createdAt', 'updatedAt']) &&
+                       isValidFeedMessage(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(messageId) &&
+                       existing().senderId == request.auth.uid &&
+                       isValidFeedMessage(incoming()) &&
+                       incoming().senderId == existing().senderId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(messageId) &&
+                       (existing().senderId == request.auth.uid || isAdmin());
     }
   }
 }

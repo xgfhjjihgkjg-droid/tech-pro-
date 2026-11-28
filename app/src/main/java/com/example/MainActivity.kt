@@ -11,10 +11,28 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -33,6 +51,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
 import androidx.credentials.CredentialManager
@@ -54,6 +77,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.crypto.CryptoEngine
+import com.example.data.AccountStatus
 import com.example.data.BiometricAuthHelper
 import com.example.data.CallLinkHelper
 import com.example.data.CallType
@@ -72,6 +96,7 @@ import com.example.data.signOutFromToKer
 import com.example.data.stringsForLanguage
 import com.example.notifications.ToKerNotificationHelper
 import com.example.ui.screens.AddContactSheet
+import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.AppLockScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallScreen
@@ -82,6 +107,7 @@ import com.example.ui.screens.GroupChatScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.JoinCallLinkDialog
 import com.example.ui.screens.LanguagePickerBottomSheet
+import com.example.ui.screens.MessageListScreen
 import com.example.ui.screens.MinimizedCallFloatingOverlay
 import com.example.ui.screens.PrivacyAndSecuritySheet
 import com.example.ui.screens.ScheduleMessageSheet
@@ -92,6 +118,7 @@ import com.example.viewmodel.CallViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.GroupChatViewModel
 import com.example.viewmodel.MainViewModel
+import com.example.viewmodel.MessageListViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -122,6 +149,12 @@ data class CallRoute(
     val callTypeName: String,
     val incomingCallId: String? = null
 )
+
+@Serializable
+data object AdminPanelRoute
+
+@Serializable
+data object MessageListRoute
 
 sealed interface NotificationNavTarget {
     data class Chat(val conversationId: String, val peerId: String) : NotificationNavTarget
@@ -437,13 +470,23 @@ private fun AuthenticatedAppGraph(
         }
     }
 
+    LaunchedEffect(user.uid, isAppInForeground) {
+        if (!isAppInForeground) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(45_000L)
+            mainViewModel.heartbeatForegroundPresence()
+        }
+    }
+
     val myProfile by mainViewModel.myProfile.collectAsStateWithLifecycle()
+    val isAdmin by mainViewModel.isAdmin.collectAsStateWithLifecycle()
     val privateAccount by mainViewModel.privateAccount.collectAsStateWithLifecycle()
     val directoryState by mainViewModel.directoryUsers.collectAsStateWithLifecycle()
     val conversationsState by mainViewModel.conversations.collectAsStateWithLifecycle()
     val groupsState by mainViewModel.groups.collectAsStateWithLifecycle()
     val scheduledMessages by mainViewModel.scheduledMessages.collectAsStateWithLifecycle()
     val incomingRingingCall by mainViewModel.incomingRingingCall.collectAsStateWithLifecycle()
+    val isDeletingAccount by mainViewModel.isDeletingAccount.collectAsStateWithLifecycle()
 
     val savedContactIds = privateAccount?.savedContactIds ?: emptyList()
     val blockedUserIds = privateAccount?.blockedUserIds ?: emptyList()
@@ -830,6 +873,20 @@ private fun AuthenticatedAppGraph(
         return
     }
 
+    if (myProfile?.accountStatusEnum == AccountStatus.SUSPENDED && !isAdmin) {
+        SuspendedAccountScreen(
+            adminNote = myProfile?.adminNote.orEmpty(),
+            onSignOut = {
+                signOutFromToKer(
+                    credentialManager = credentialManager,
+                    scope = scope,
+                    beforeSignOut = { mainViewModel.markOfflineBeforeSignOut() }
+                )
+            }
+        )
+        return
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         NavHost(
             navController = navController,
@@ -862,8 +919,60 @@ private fun AuthenticatedAppGraph(
                     },
                     onStartCall = { peerId, callType, incomingCallId ->
                         launchOrResumeCall(peerId, callType, incomingCallId)
+                    },
+                    isAdmin = isAdmin,
+                    onOpenAdminPanel = {
+                        navController.navigate(AdminPanelRoute) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onOpenMessageList = {
+                        navController.navigate(MessageListRoute) {
+                            launchSingleTop = true
+                        }
                     }
                 )
+            }
+
+            composable<MessageListRoute> {
+                val messageListViewModel: MessageListViewModel = viewModel(
+                    key = "${user.uid}_feed_messages",
+                    factory = viewModelFactory {
+                        initializer {
+                            val app = checkNotNull(this[APPLICATION_KEY])
+                            val dbId = app.getString(R.string.firestore_database_id)
+                            val db = FirebaseFirestore.getInstance(dbId)
+                            MessageListViewModel(
+                                repository = ChatRepository(db),
+                                currentUserId = user.uid,
+                                fallbackSenderName = user.displayName ?: "ToKer User",
+                                fallbackSenderPhotoUrl = user.photoUrl?.toString()
+                            )
+                        }
+                    }
+                )
+                MessageListScreen(
+                    viewModel = messageListViewModel,
+                    currentUserId = user.uid,
+                    isAdmin = isAdmin,
+                    themeSettings = themeSettings,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<AdminPanelRoute> {
+                if (!isAdmin) {
+                    LaunchedEffect(Unit) {
+                        navController.popBackStack()
+                    }
+                    Box(modifier = Modifier.fillMaxSize())
+                } else {
+                    AdminPanelScreen(
+                        viewModel = mainViewModel,
+                        currentUserId = user.uid,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
             }
 
         composable<ChatRoute> { backStackEntry ->
@@ -1081,6 +1190,23 @@ private fun AuthenticatedAppGraph(
                 ToKerNotificationHelper.openAppNotificationSettings(context)
             },
             onUnblockUser = { uid -> mainViewModel.toggleBlockedUser(uid) },
+            isDeletingAccount = isDeletingAccount,
+            onDeleteAccount = {
+                mainViewModel.deleteMyAccount(
+                    onDeleted = {
+                        showPrivacySheet = false
+                        scope.launch { securityPrefs.clearAllLocks() }
+                        signOutFromToKer(
+                            credentialManager = credentialManager,
+                            scope = scope
+                        )
+                    },
+                    onRequiresRecentLogin = { msg ->
+                        showPrivacySheet = false
+                        mainViewModel.notifyError(msg)
+                    }
+                )
+            },
             onDismiss = { showPrivacySheet = false }
         )
     }
@@ -1118,8 +1244,13 @@ private fun AuthenticatedAppGraph(
         AddContactSheet(
             myUid = user.uid,
             myHandle = myProfile?.handle ?: "@toker_user",
+            myPhoneNumber = privateAccount?.phoneNumber ?: user.phoneNumber,
             savedContactIds = savedContactIds,
             directoryUsers = directoryList,
+            onBindPhoneNumber = { rawPhone -> mainViewModel.bindMyPhoneNumber(rawPhone) },
+            onSyncDeviceContacts = { deviceContacts, onComplete ->
+                mainViewModel.syncDeviceContacts(deviceContacts, onComplete)
+            },
             onSearchAndAdd = { query ->
                 mainViewModel.addContactByQuery(query)
             },
@@ -1171,5 +1302,89 @@ private fun AuthenticatedAppGraph(
         )
     }
 }
+
+@Composable
+private fun SuspendedAccountScreen(
+    adminNote: String,
+    onSignOut: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.background,
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 4.dp,
+                modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Block,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.account_suspended_title),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = stringResource(R.string.account_suspended_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    if (adminNote.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Reason: $adminNote",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        onClick = onSignOut,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("suspended_sign_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.sign_out))
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 

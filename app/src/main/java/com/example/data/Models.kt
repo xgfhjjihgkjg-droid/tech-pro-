@@ -1,6 +1,7 @@
 package com.example.data
 
 import androidx.annotation.Keep
+import androidx.compose.runtime.Immutable
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
@@ -69,6 +70,17 @@ enum class CallStatus {
     }
 }
 
+enum class AccountStatus(val label: String) {
+    ACTIVE("Active"),
+    SUSPENDED("Suspended");
+
+    companion object {
+        fun fromRaw(raw: String?): AccountStatus =
+            entries.firstOrNull { it.name == raw } ?: ACTIVE
+    }
+}
+
+@Immutable
 @Keep
 @IgnoreExtraProperties
 data class DirectoryUser(
@@ -84,6 +96,12 @@ data class DirectoryUser(
     val statusMessage: String = "",
     val statusMood: String = "Available",
     val discoverable: Boolean = true,
+    val phoneHash: String? = null,
+    val accountStatus: String = AccountStatus.ACTIVE.name,
+    val verifiedBadge: Boolean = false,
+    val adminNote: String = "",
+    val signInCount: Long = 1L,
+    val lastLoginAt: Timestamp? = null,
     val lastSeenVisibility: String = PrivacyAudience.EVERYONE.name,
     val photoVisibility: String = PrivacyAudience.EVERYONE.name,
     val statusVisibility: String = PrivacyAudience.EVERYONE.name,
@@ -95,6 +113,9 @@ data class DirectoryUser(
     val presenceEnum: PresenceStatus
         get() = PresenceStatus.fromRaw(presence)
 
+    val accountStatusEnum: AccountStatus
+        get() = AccountStatus.fromRaw(accountStatus)
+
     val lastSeenVisibilityEnum: PrivacyAudience
         get() = PrivacyAudience.fromRaw(lastSeenVisibility)
 
@@ -104,6 +125,45 @@ data class DirectoryUser(
     val statusVisibilityEnum: PrivacyAudience
         get() = PrivacyAudience.fromRaw(statusVisibility)
 }
+
+@Keep
+@IgnoreExtraProperties
+data class AdminRole(
+    @DocumentId val id: String = "",
+    val uid: String = "",
+    val email: String = "",
+    val displayName: String = "",
+    val role: String = "MODERATOR",
+    val grantedBy: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AdminAuditLog(
+    @DocumentId val id: String = "",
+    val adminUid: String = "",
+    val adminEmail: String = "",
+    val targetUid: String = "",
+    val targetName: String = "",
+    val action: String = "",
+    val details: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Immutable
+@Keep
+@IgnoreExtraProperties
+data class FeedMessage(
+    @DocumentId val id: String = "",
+    val senderId: String = "",
+    val senderName: String = "",
+    val senderPhotoUrl: String? = null,
+    val text: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
 
 @Keep
 @IgnoreExtraProperties
@@ -132,6 +192,7 @@ data class PrivateAccount(
         get() = PrivacyAudience.fromRaw(statusVisibility)
 }
 
+@Immutable
 @Keep
 @IgnoreExtraProperties
 data class StatusUpdate(
@@ -146,6 +207,7 @@ data class StatusUpdate(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+@Immutable
 @Keep
 @IgnoreExtraProperties
 data class Conversation(
@@ -203,6 +265,7 @@ data class EncryptedMessage(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+@Immutable
 data class DecryptedMessageUi(
     val raw: EncryptedMessage,
     val plaintext: String,
@@ -210,6 +273,13 @@ data class DecryptedMessageUi(
     val payload: RichMessagePayload = RichMessageCodec.decode(plaintext, raw.messageType)
 )
 
+@Immutable
+data class MessageCountSummary(
+    val totalCount: Int = 0,
+    val unreadCount: Int = 0
+)
+
+@Immutable
 data class ConversationListItemUi(
     val conversation: Conversation,
     val peerId: String,
@@ -225,7 +295,9 @@ data class ConversationListItemUi(
     val lastMessagePreview: String,
     val isLastMessageEncrypted: Boolean,
     val isLastMessageMine: Boolean = false,
-    val isLastMessageReadByPeer: Boolean = false
+    val isLastMessageReadByPeer: Boolean = false,
+    val messageCount: Int = 0,
+    val unreadCount: Int = 0
 )
 
 @Keep
@@ -238,6 +310,7 @@ data class TypingState(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+@Immutable
 @Keep
 @IgnoreExtraProperties
 data class CallSession(
@@ -335,6 +408,7 @@ data class LiveStory(
         get() = StoryGradient.fromRaw(gradientId)
 }
 
+@Immutable
 data class AuthorStoriesGroup(
     val authorId: String,
     val authorName: String,
@@ -344,6 +418,7 @@ data class AuthorStoriesGroup(
     val hasUnviewed: Boolean
 )
 
+@Immutable
 @Keep
 @IgnoreExtraProperties
 data class GroupChat(
@@ -405,6 +480,7 @@ data class GroupMessage(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+@Immutable
 data class DecryptedGroupMessageUi(
     val raw: GroupMessage,
     val plaintext: String,
@@ -412,8 +488,11 @@ data class DecryptedGroupMessageUi(
     val payload: RichMessagePayload = RichMessageCodec.decode(plaintext, raw.messageType)
 )
 
+@Immutable
 data class GroupListItemUi(
     val group: GroupChat,
     val memberCount: Int,
-    val lastMessagePreview: String
+    val lastMessagePreview: String,
+    val messageCount: Int = 0,
+    val unreadCount: Int = 0
 )

@@ -20,6 +20,12 @@
         "statusMessage": { "type": "string", "description": "Real-time custom status message." },
         "statusMood": { "type": "string", "description": "Mood or activity badge label." },
         "discoverable": { "type": "boolean", "description": "Whether user appears in the discoverable directory." },
+        "phoneHash": { "type": "string", "description": "Optional SHA-256 digest of normalized phone number for privacy-preserving contact discovery." },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"], "description": "Admin-controlled account moderation status." },
+        "verifiedBadge": { "type": "boolean", "description": "Whether the user holds an admin-granted verified badge." },
+        "adminNote": { "type": "string", "description": "Optional moderation note set by an administrator." },
+        "signInCount": { "type": "integer", "description": "Cumulative login count tracked for admin analytics." },
+        "lastLoginAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the most recent sign-in." },
         "lastSeenVisibility": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "NOBODY"], "description": "Who can view last seen and presence." },
         "photoVisibility": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "NOBODY"], "description": "Who can view profile photo." },
         "statusVisibility": { "type": "string", "enum": ["EVERYONE", "CONTACTS", "NOBODY"], "description": "Who can view live status and stories." },
@@ -244,6 +250,50 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
       },
       "required": ["groupId", "participantIds", "senderId", "senderName", "ciphertext", "iv", "encryptionAlg", "readBy", "createdAt", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Zero-trust RBAC role assignment document for ToKer administrators.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID of the administrator." },
+        "email": { "type": "string", "description": "Admin email or handle." },
+        "displayName": { "type": "string", "description": "Admin display name." },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "MODERATOR"], "description": "Admin privilege tier." },
+        "grantedBy": { "type": "string", "description": "UID of admin who granted the role." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["uid", "email", "displayName", "role", "grantedBy", "createdAt", "updatedAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable append-only audit trail for administrative moderation actions.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "description": "UID of acting administrator." },
+        "adminEmail": { "type": "string", "description": "Email or identifier of acting administrator." },
+        "targetUid": { "type": "string", "description": "UID of moderated user." },
+        "targetName": { "type": "string", "description": "Display name of moderated user." },
+        "action": { "type": "string", "description": "Moderation action identifier." },
+        "details": { "type": "string", "description": "Summary of moderation change." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of audit event." }
+      },
+      "required": ["adminUid", "adminEmail", "targetUid", "targetName", "action", "details", "createdAt"]
+    },
+    "FeedMessage": {
+      "title": "FeedMessage",
+      "description": "Real-time Firestore text message stored in the community message list.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "description": "Sender Firebase Auth UID." },
+        "senderName": { "type": "string", "description": "Sender display name." },
+        "senderPhotoUrl": { "type": "string", "description": "Optional sender avatar URL." },
+        "text": { "type": "string", "description": "Text message body (1..1000 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["senderId", "senderName", "text", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -294,6 +344,18 @@
     "/calls/{callId}/candidates/{candidateId}": {
       "schema": { "$ref": "#/entities/IceCandidate" },
       "description": "WebRTC ICE candidates for call establishment."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Admin role assignments for RBAC."
+    },
+    "/admin_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Immutable admin moderation audit logs."
+    },
+    "/feed_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/FeedMessage" },
+      "description": "Real-time Firestore community text message list."
     }
   }
 }

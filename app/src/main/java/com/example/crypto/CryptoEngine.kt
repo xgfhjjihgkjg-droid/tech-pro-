@@ -46,11 +46,9 @@ data class EncryptedPayload(
 class CryptoEngine(private val context: Context? = null) {
 
     private val secureRandom = SecureRandom()
-    private val sessionKeyCache: MutableMap<String, SecretKey> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, SecretKey>(128, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SecretKey>?): Boolean = size > 128
-        }
-    )
+    private val sessionKeyCache = com.example.data.BoundedLruCache<String, SecretKey>(256)
+    private val privateKeyTagCache = java.util.WeakHashMap<PrivateKey, String>()
+    private val publicKeyCache = com.example.data.BoundedLruCache<String, PublicKey>(256)
 
     suspend fun getOrCreateIdentityKeys(uid: String): IdentityKeyBundle {
         require(uid.isNotBlank()) { "UID cannot be blank for key vault lookup" }
@@ -93,6 +91,27 @@ class CryptoEngine(private val context: Context? = null) {
         )
     }
 
+    suspend fun clearIdentityKeys(uid: String) {
+        if (uid.isBlank()) return
+        sessionKeyCache.clear()
+        val ctx = context
+        if (ctx != null) {
+            runCatching {
+                ctx.keyVaultDataStore.edit { prefs ->
+                    prefs.remove(stringPreferencesKey("priv_$uid"))
+                    prefs.remove(stringPreferencesKey("pub_$uid"))
+                }
+            }
+        }
+        runCatching {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val alias = "ciphertalk_master_$uid"
+            if (keyStore.containsAlias(alias)) {
+                keyStore.deleteEntry(alias)
+            }
+        }
+    }
+
     fun generateEcKeyPair(): KeyPair {
         val generator = KeyPairGenerator.getInstance("EC")
         generator.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
@@ -102,9 +121,27 @@ class CryptoEngine(private val context: Context? = null) {
     fun encodePublicKey(publicKey: PublicKey): String =
         Base64.encodeToString(publicKey.encoded, Base64.NO_WRAP)
 
-    fun decodePublicKey(publicKeyBase64: String): PublicKey {
-        val bytes = Base64.decode(publicKeyBase64, Base64.NO_WRAP)
-        return KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
+    fun decodePublicKey(publicKeyBase64: String): PublicKey =
+        publicKeyCache.getOrPut(publicKeyBase64) {
+            val bytes = Base64.decode(publicKeyBase64, Base64.NO_WRAP)
+            KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
+        }
+
+    private fun privateKeyCacheTag(privateKey: PrivateKey): String {
+        synchronized(privateKeyTagCache) {
+            privateKeyTagCache[privateKey]?.let { return it }
+        }
+        val encoded = privateKey.encoded
+        val tag = if (encoded != null) {
+            val digest = MessageDigest.getInstance("SHA-256").digest(encoded)
+            Base64.encodeToString(digest, Base64.NO_WRAP)
+        } else {
+            System.identityHashCode(privateKey).toString()
+        }
+        synchronized(privateKeyTagCache) {
+            privateKeyTagCache[privateKey] = tag
+        }
+        return tag
     }
 
     fun deriveSessionAesKey(
@@ -112,8 +149,8 @@ class CryptoEngine(private val context: Context? = null) {
         peerPublicKeyBase64: String,
         conversationId: String
     ): SecretKey {
-        val cacheKey = "${System.identityHashCode(myPrivateKey)}|$peerPublicKeyBase64|$conversationId"
-        sessionKeyCache[cacheKey]?.let { return it }
+        val cacheKey = "${privateKeyCacheTag(myPrivateKey)}|$peerPublicKeyBase64|$conversationId"
+        sessionKeyCache.get(cacheKey)?.let { return it }
 
         val peerPublicKey = decodePublicKey(peerPublicKeyBase64)
         val keyAgreement = KeyAgreement.getInstance("ECDH")
@@ -132,7 +169,7 @@ class CryptoEngine(private val context: Context? = null) {
         val info = "CipherTalk-E2EE-v1|$conversationId".toByteArray(Charsets.UTF_8) + byteArrayOf(0x01)
         val okm = hmacExpand.doFinal(info)
         val derived = SecretKeySpec(okm.copyOf(32), "AES")
-        sessionKeyCache[cacheKey] = derived
+        sessionKeyCache.put(cacheKey, derived)
         return derived
     }
 

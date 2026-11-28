@@ -141,6 +141,7 @@ import com.example.ui.components.formatDisappearingLabel
 import com.example.ui.components.formatLastSeen
 import com.example.ui.components.formatTimeOnly
 import com.example.ui.components.isVisibleForAudience
+import com.example.ui.components.resolveEffectivePresence
 import com.example.viewmodel.ChatViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -458,7 +459,14 @@ fun ChatScreen(
                             UserAvatarWithPresence(
                                 name = displayPeerTitle,
                                 photoUrl = peerProfile?.photoUrl,
-                                presence = peerProfile?.presenceEnum ?: PresenceStatus.OFFLINE,
+                                presence = peerProfile?.let { p ->
+                                    resolveEffectivePresence(
+                                        presence = p.presenceEnum,
+                                        lastSeenAt = p.lastSeenAt,
+                                        visibility = p.lastSeenVisibilityEnum,
+                                        isSavedContact = isSavedContact
+                                    )
+                                } ?: PresenceStatus.OFFLINE,
                                 size = 40.dp,
                                 avatarBase64 = peerProfile?.avatarBase64,
                                 hideAvatar = hidePeerAvatar
@@ -927,9 +935,11 @@ fun ChatScreen(
             ) {
                 val successList = (messagesState as? UiState.Success<List<DecryptedMessageUi>>)?.data ?: emptyList()
                 val pinnedId = conversation?.pinnedMessageId
-                val pinnedIndex = if (!pinnedId.isNullOrBlank()) {
-                    successList.indexOfFirst { it.raw.id == pinnedId }
-                } else -1
+                val pinnedIndex = remember(successList, pinnedId) {
+                    if (!pinnedId.isNullOrBlank()) {
+                        successList.indexOfFirst { it.raw.id == pinnedId }
+                    } else -1
+                }
                 if (pinnedIndex >= 0) {
                     val pinnedMsg = successList[pinnedIndex]
                     PinnedMessageBanner(
@@ -969,7 +979,7 @@ fun ChatScreen(
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                item {
+                                item(key = "e2ee_header", contentType = "e2ee_header") {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -982,7 +992,11 @@ fun ChatScreen(
                                     }
                                 }
 
-                                items(state.data, key = { it.raw.id }) { msgUi ->
+                                items(
+                                    items = state.data,
+                                    key = { it.raw.id },
+                                    contentType = { "chat_message" }
+                                ) { msgUi ->
                                     val isMine = msgUi.raw.senderId == currentUserId
                                     val isReadByPeer = peerId in msgUi.raw.readBy
                                     SwipeToReplyContainer(
@@ -1013,7 +1027,7 @@ fun ChatScreen(
                                     }
                                 }
 
-                                item {
+                                item(key = "typing_indicator", contentType = "typing_indicator") {
                                     androidx.compose.animation.AnimatedVisibility(visible = isPeerTyping) {
                                         Surface(
                                             color = MaterialTheme.colorScheme.surfaceVariant,
